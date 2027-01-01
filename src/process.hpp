@@ -57,6 +57,7 @@ struct ProcessState {
     bool layoutValidated = false;
 };
 
+HWND FindSynergyWindow(DWORD processId);
 DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
