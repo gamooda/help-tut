@@ -129,7 +129,6 @@ bool OffsetsConfigured(const Config& config) {
            config.originOffset != 0 &&
            config.collisionMinsOffset != 0 &&
            config.collisionMaxsOffset != 0 &&
-           config.healthOffset != 0 &&
            config.teamOffset != 0 &&
            config.lifeStateOffset != 0 &&
            config.activeWeaponOffset != 0 &&
