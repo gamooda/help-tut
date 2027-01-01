@@ -76,6 +76,7 @@ std::atomic_bool g_scanComplete{false};
 std::atomic<std::shared_ptr<const InternalFrame>> g_frame;
 std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> g_cachedEntities;
 std::thread g_worker;
+std::wstring g_configPath;
 ProcessState g_process;
 InternalSharedSettings* g_sharedSettings = nullptr;
 HANDLE g_sharedSettingsMapping = nullptr;
