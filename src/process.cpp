@@ -516,7 +516,7 @@ bool ResolveClientInterfaceObject(HANDLE process, const ProcessState& state,
 }
 
 std::uintptr_t ReadClientClassHead(HANDLE process, const ProcessState& state,
-    const Config& config, std::uintptr_t interfaceObject) {
+    std::uintptr_t interfaceObject) {
     std::uintptr_t vtable = 0;
     std::uintptr_t method = 0;
     if (!ReadPointer(process, interfaceObject, 4, vtable) ||
