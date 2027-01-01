@@ -10,8 +10,9 @@
   "collision_mins_offset": "0x1D4",
   "collision_maxs_offset": "0x1E0",
   "health_offset": "0xAC",
-  "max_health_offset": "0xFD0",
   "armor_offset": "0x0",
+  "team_offset": "0xB4",
+  "life_state_offset": "0xAB",
   "active_weapon_offset": "0xF88",
   "engine_view_root_rva": "0x6BDB88",
   "view_root_vtable_check_offset": "0x34",
@@ -22,7 +23,6 @@
   "view_record_stride": "0x18C",
   "view_matrix_array_adjustment": -68,
   "hostile_npc_vtable_rvas": [
-    "0x725954",
     "0x772694",
     "0x7780D4",
     "0x778FB4",
