@@ -730,27 +730,93 @@ bool AttachProcess(ProcessState& state, const Config& config) {
     return true;
 }
 
+bool AttachCurrentProcess(ProcessState& state, const Config& config) {
+    CloseProcess(state);
+    const DWORD processId = GetCurrentProcessId();
+    HANDLE process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, processId);
+    if (!process) return false;
+
+    state.handle = process;
+    state.processId = processId;
+    state.gameWindow = FindWindowForProcess(processId);
+    state.targetPointerSize = 4;
+
+    if (!FindModule(processId, config.clientModuleName, state.clientBase, state.clientSize) ||
+        !FindModule(processId, config.engineModuleName, state.engineBase, state.engineSize)) {
+        CloseProcess(state);
+        return false;
+    }
+
+    std::int32_t highestIndex = -1;
+    if (!ReadValue(process, state.clientBase + config.highestEntityIndexRva, highestIndex) ||
+        highestIndex < -1 || highestIndex > static_cast<std::int32_t>(config.maxEntityIndex)) {
+        CloseProcess(state);
+        return false;
+    }
+
+    std::uintptr_t viewRoot = 0;
+    std::uintptr_t viewVtable = 0;
+    std::uintptr_t expectedMethod = 0;
+    state.layoutValidated =
+        ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) &&
+        viewRoot != 0 &&
+        ReadPointer(state.handle, viewRoot, 4, viewVtable) &&
+        viewVtable != 0 &&
+        ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod) &&
+        expectedMethod == state.engineBase + config.viewRootExpectedMethodRva;
+    if (!state.layoutValidated) {
+        CloseProcess(state);
+        return false;
+    }
+    return true;
+}
+
 void CloseProcess(ProcessState& state) {
     if (state.handle) CloseHandle(state.handle);
     state = {};
 }
 
-bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]) {
-    if (!state.handle || state.engineBase == 0) return false;
+bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16], MatrixDiagnostics* diagnostics) {
+    if (diagnostics) *diagnostics = {};
+    if (!state.handle || state.engineBase == 0) {
+        if (diagnostics) diagnostics->failureStage = 1;
+        return false;
+    }
 
     std::uintptr_t viewRoot = 0;
-    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) || viewRoot == 0) return false;
+    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) || viewRoot == 0) {
+        if (diagnostics) diagnostics->failureStage = 2;
+        return false;
+    }
 
     std::uintptr_t viewVtable = 0;
-    if (!ReadPointer(state.handle, viewRoot, 4, viewVtable) || viewVtable == 0) return false;
+    if (!ReadPointer(state.handle, viewRoot, 4, viewVtable) || viewVtable == 0) {
+        if (diagnostics) diagnostics->failureStage = 3;
+        return false;
+    }
 
     std::uintptr_t expectedMethod = 0;
-    if (!ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod)) return false;
-    if (expectedMethod != state.engineBase + config.viewRootExpectedMethodRva) return false;
+    if (!ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod)) {
+        if (diagnostics) diagnostics->failureStage = 4;
+        return false;
+    }
+    if (expectedMethod != state.engineBase + config.viewRootExpectedMethodRva) {
+        if (diagnostics) diagnostics->failureStage = 5;
+        return false;
+    }
 
     std::uintptr_t matrixAddress = 0;
-    if (!ResolveMatrixAddress(state, config, viewRoot, matrixAddress)) return false;
-    return ReadStableMatrixAt(state.handle, matrixAddress, matrix);
+    if (!ResolveMatrixAddress(state, config, viewRoot, matrixAddress)) {
+        if (diagnostics) diagnostics->failureStage = 6;
+        return false;
+    }
+    if (diagnostics) diagnostics->matrixAddress = matrixAddress;
+    const bool valid = ReadStableMatrixAt(state.handle, matrixAddress, matrix);
+    if (diagnostics) {
+        diagnostics->valid = valid;
+        diagnostics->failureStage = valid ? 0 : 7;
+    }
+    return valid;
 }
 
 std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& config,
@@ -807,7 +873,8 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         }
     }
 
-    stats.entityListRead = stats.slotsRead > 0;
+    stats.entityListRead = stats.slotsRead == static_cast<std::int32_t>(entryCount);
+    stats.scanComplete = stats.entityListRead;
     static DWORD metadataProcessId = 0;
     static std::uintptr_t metadataClientBase = 0;
     static std::uint32_t metadataClientSize = 0;
