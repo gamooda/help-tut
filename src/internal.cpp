@@ -270,90 +270,331 @@ bool RenderFrame(IDirect3DDevice9* device) {
     state->Release();
     return drew;
 }
-HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
+void EnterHook() {
     g_activeHooks.fetch_add(1, std::memory_order_acq_rel);
-    if (!g_stop.load(std::memory_order_acquire)) RenderFrame(device);
-    const EndSceneFunction original = g_originalEndScene;
-    const HRESULT result = original ? original(device) : D3D_OK;
+}
+
+void LeaveHook() {
     g_activeHooks.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool PatchSlot(void** slot, void* replacement, void** original, std::vector<ImportPatch>& collection) {
+    if (!slot || !replacement) return false;
+    std::lock_guard<std::mutex> lock(g_patchMutex);
+    const auto existing = std::find_if(collection.begin(), collection.end(),
+        [&](const ImportPatch& item) { return item.slot == slot; });
+    if (existing != collection.end()) return *slot == replacement;
+
+    void* current = *slot;
+    if (current == replacement) return true;
+    DWORD previousProtection = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) return false;
+    if (original && !*original) *original = current;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), replacement);
+    DWORD ignored = 0;
+    VirtualProtect(slot, sizeof(void*), previousProtection, &ignored);
+    collection.push_back({slot, current, replacement});
+    return true;
+}
+
+bool PatchVtable(void* object, std::size_t index, void* replacement, void** original) {
+    if (!object) return false;
+    void** table = *reinterpret_cast<void***>(object);
+    if (!table) return false;
+    return PatchSlot(&table[index], replacement, original, g_vtablePatches);
+}
+
+void PatchDevice(IDirect3DDevice9* device, bool isEx) {
+    if (!device) return;
+    const bool presentHooked = PatchVtable(device, 17, reinterpret_cast<void*>(&HookPresent),
+        reinterpret_cast<void**>(&g_originalPresent));
+    const bool endSceneHooked = PatchVtable(device, 42, reinterpret_cast<void*>(&HookEndScene),
+        reinterpret_cast<void**>(&g_originalEndScene));
+    PatchVtable(device, 16, reinterpret_cast<void*>(&HookReset),
+        reinterpret_cast<void**>(&g_originalReset));
+    if (isEx) {
+        PatchVtable(device, 121, reinterpret_cast<void*>(&HookPresentEx),
+            reinterpret_cast<void**>(&g_originalPresentEx));
+        PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
+            reinterpret_cast<void**>(&g_originalResetEx));
+        g_d3d9ExDetected.store(1, std::memory_order_release);
+    }
+    if (presentHooked || endSceneHooked) g_hookInstalled.store(true, std::memory_order_release);
+}
+
+void PatchFactory(IDirect3D9* d3d, bool isEx) {
+    if (!d3d) return;
+    PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
+        reinterpret_cast<void**>(&g_originalCreateDevice));
+    if (isEx) {
+        PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
+            reinterpret_cast<void**>(&g_originalCreateDeviceEx));
+        g_d3d9ExDetected.store(1, std::memory_order_release);
+    }
+}
+
+IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
+    EnterHook();
+    const Create9Function original = g_originalCreate9;
+    IDirect3D9* result = original ? original(sdkVersion) : nullptr;
+    if (result) PatchFactory(result, false);
+    LeaveHook();
     return result;
 }
 
-bool InstallEndSceneHook() {
-    WNDCLASSEXW windowClass{};
-    windowClass.cbSize = sizeof(windowClass);
-    windowClass.lpfnWndProc = DefWindowProcW;
-    windowClass.hInstance = g_module;
-    windowClass.lpszClassName = L"SynergyInternalD3D9Probe";
-    RegisterClassExW(&windowClass);
+HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
+    EnterHook();
+    g_d3d9ExDetected.fetch_add(1, std::memory_order_relaxed);
+    const Create9ExFunction original = g_originalCreate9Ex;
+    const HRESULT status = original ? original(sdkVersion, result) : D3DERR_NOTAVAILABLE;
+    if (SUCCEEDED(status) && result && *result) PatchFactory(*result, true);
+    LeaveHook();
+    return status;
+}
 
-    HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP,
-        0, 0, 8, 8, nullptr, nullptr, g_module, nullptr);
-    if (!window) return false;
+HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE deviceType,
+    HWND focusWindow, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters,
+    IDirect3DDevice9** device) {
+    EnterHook();
+    const CreateDeviceFunction original = g_originalCreateDevice;
+    const HRESULT status = original ?
+        original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, device) : D3DERR_NOTAVAILABLE;
+    if (SUCCEEDED(status) && device && *device) {
+        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        PatchDevice(*device, false);
+    }
+    LeaveHook();
+    return status;
+}
 
-    IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) {
-        DestroyWindow(window);
-        UnregisterClassW(windowClass.lpszClassName, g_module);
+HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE deviceType,
+    HWND focusWindow, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters,
+    D3DDISPLAYMODEEX* fullscreenMode, IDirect3DDevice9Ex** device) {
+    EnterHook();
+    g_d3d9ExDetected.store(1, std::memory_order_release);
+    const CreateDeviceExFunction original = g_originalCreateDeviceEx;
+    const HRESULT status = original ?
+        original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, fullscreenMode, device) :
+        D3DERR_NOTAVAILABLE;
+    if (SUCCEEDED(status) && device && *device) {
+        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        PatchDevice(*device, true);
+    }
+    LeaveHook();
+    return status;
+}
+
+bool RenderAtPresent(IDirect3DDevice9* device) {
+    if (g_endSceneObserved.exchange(true, std::memory_order_acq_rel)) return false;
+    if (FAILED(device->BeginScene())) return false;
+    const bool drew = RenderFrame(device);
+    if (g_originalEndScene) g_originalEndScene(device);
+    g_frameRendered.store(drew, std::memory_order_release);
+    return drew;
+}
+
+HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
+    EnterHook();
+    g_endSceneCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!g_stop.load(std::memory_order_acquire) &&
+        !g_endSceneObserved.exchange(true, std::memory_order_acq_rel)) {
+        g_frameRendered.store(RenderFrame(device), std::memory_order_release);
+    }
+    const EndSceneFunction original = g_originalEndScene;
+    const HRESULT result = original ? original(device) : D3D_OK;
+    LeaveHook();
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* source,
+    const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion) {
+    EnterHook();
+    g_presentCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
+        RenderAtPresent(device);
+    }
+    const PresentFunction original = g_originalPresent;
+    const HRESULT result = original ? original(device, source, destination, overrideWindow, dirtyRegion) : D3DERR_INVALIDCALL;
+    if (result == D3DERR_DEVICELOST || result == D3DERR_DEVICENOTRESET) {
+        g_deviceLost.store(true, std::memory_order_release);
+    } else if (SUCCEEDED(result)) {
+        g_deviceLost.store(false, std::memory_order_release);
+    }
+    g_endSceneObserved.store(false, std::memory_order_release);
+    g_frameRendered.store(false, std::memory_order_release);
+    LeaveHook();
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex* device, const RECT* source,
+    const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
+    EnterHook();
+    g_presentCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
+        RenderAtPresent(device);
+    }
+    const PresentExFunction original = g_originalPresentEx;
+    const HRESULT result = original ?
+        original(device, source, destination, overrideWindow, dirtyRegion, flags) : D3DERR_INVALIDCALL;
+    if (result == D3DERR_DEVICELOST || result == D3DERR_DEVICENOTRESET) {
+        g_deviceLost.store(true, std::memory_order_release);
+    } else if (SUCCEEDED(result)) {
+        g_deviceLost.store(false, std::memory_order_release);
+    }
+    g_endSceneObserved.store(false, std::memory_order_release);
+    g_frameRendered.store(false, std::memory_order_release);
+    LeaveHook();
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters) {
+    EnterHook();
+    g_resetCalls.fetch_add(1, std::memory_order_relaxed);
+    const ResetFunction original = g_originalReset;
+    const HRESULT result = original ? original(device, parameters) : D3DERR_INVALIDCALL;
+    g_deviceLost.store(FAILED(result), std::memory_order_release);
+    LeaveHook();
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE HookResetEx(IDirect3DDevice9Ex* device, D3DPRESENT_PARAMETERS* parameters,
+    D3DDISPLAYMODEEX* mode) {
+    EnterHook();
+    g_resetCalls.fetch_add(1, std::memory_order_relaxed);
+    const ResetExFunction original = g_originalResetEx;
+    const HRESULT result = original ? original(device, parameters, mode) : D3DERR_INVALIDCALL;
+    g_deviceLost.store(FAILED(result), std::memory_order_release);
+    LeaveHook();
+    return result;
+}
+
+bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
+    auto* base = reinterpret_cast<std::uint8_t*>(module);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    if (dos->e_lfanew <= 0 || static_cast<DWORD>(dos->e_lfanew) > moduleSize - sizeof(IMAGE_NT_HEADERS32)) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
+    const auto directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!directory.VirtualAddress || directory.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
+        directory.VirtualAddress > moduleSize || directory.Size > moduleSize - directory.VirtualAddress) return false;
+
+    bool found = false;
+    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress);
+    const std::size_t descriptorCount = directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    for (std::size_t index = 0; index < descriptorCount && descriptor[index].Name != 0; ++index) {
+        if (descriptor[index].Name >= moduleSize) continue;
+        const char* importedModule = reinterpret_cast<const char*>(base + descriptor[index].Name);
+        if (_stricmp(importedModule, "d3d9.dll") != 0) continue;
+        if (!descriptor[index].OriginalFirstThunk || !descriptor[index].FirstThunk) continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor[index].OriginalFirstThunk);
+        auto* addresses = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor[index].FirstThunk);
+        for (std::size_t thunkIndex = 0; names[thunkIndex].u1.AddressOfData != 0; ++thunkIndex) {
+            if (IMAGE_SNAP_BY_ORDINAL32(names[thunkIndex].u1.Ordinal)) continue;
+            const DWORD nameRva = names[thunkIndex].u1.AddressOfData;
+            if (nameRva >= moduleSize) continue;
+            auto* importName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameRva);
+            const char* name = reinterpret_cast<const char*>(importName->Name);
+            void* replacement = nullptr;
+            void** original = nullptr;
+            if (std::strcmp(name, "Direct3DCreate9") == 0) {
+                replacement = reinterpret_cast<void*>(&HookDirect3DCreate9);
+                original = reinterpret_cast<void**>(&g_originalCreate9);
+            } else if (std::strcmp(name, "Direct3DCreate9Ex") == 0) {
+                replacement = reinterpret_cast<void*>(&HookDirect3DCreate9Ex);
+                original = reinterpret_cast<void**>(&g_originalCreate9Ex);
+                g_d3d9ExDetected.store(1, std::memory_order_release);
+            }
+            if (!replacement) continue;
+            auto* slot = reinterpret_cast<void**>(&addresses[thunkIndex].u1.Function);
+            if (PatchSlot(slot, replacement, original, g_importPatches)) found = true;
+        }
+    }
+    return found;
+}
+
+bool InstallFactoryHooks() {
+    g_d3d9Module = GetModuleHandleW(L"d3d9.dll");
+    if (!g_d3d9Module) g_d3d9Module = LoadLibraryW(L"d3d9.dll");
+    if (!g_d3d9Module) {
+        g_lastError.store(1, std::memory_order_release);
         return false;
     }
 
-    D3DPRESENT_PARAMETERS parameters{};
-    parameters.Windowed = TRUE;
-    parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    parameters.hDeviceWindow = window;
-    parameters.BackBufferFormat = D3DFMT_UNKNOWN;
-    parameters.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-
-    IDirect3DDevice9* device = nullptr;
-    HRESULT created = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &parameters, &device);
-    if (FAILED(created)) {
-        created = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_REF, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &parameters, &device);
-    }
-
-    bool installed = false;
-    if (SUCCEEDED(created) && device) {
-        auto table = *reinterpret_cast<void***>(device);
-        g_endSceneSlot = &table[42];
-        g_originalEndScene = reinterpret_cast<EndSceneFunction>(*g_endSceneSlot);
-        DWORD previousProtection = 0;
-        if (VirtualProtect(g_endSceneSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) {
-            InterlockedExchangePointer(reinterpret_cast<void* volatile*>(g_endSceneSlot),
-                reinterpret_cast<void*>(&HookEndScene));
-            DWORD ignored = 0;
-            VirtualProtect(g_endSceneSlot, sizeof(void*), previousProtection, &ignored);
-            installed = true;
+    bool patched = false;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Module32FirstW(snapshot, &entry)) {
+            do {
+                if (PatchModuleImports(entry.hModule, entry.modBaseSize)) patched = true;
+            } while (Module32NextW(snapshot, &entry));
         }
-        device->Release();
+        CloseHandle(snapshot);
     }
 
-    d3d->Release();
-    DestroyWindow(window);
-    UnregisterClassW(windowClass.lpszClassName, g_module);
-    return installed;
-}
-
-bool RemoveEndSceneHook() {
-    if (!g_endSceneSlot || !g_originalEndScene) return true;
-    DWORD previousProtection = 0;
-    if (!VirtualProtect(g_endSceneSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) return false;
-
-    void* current = *g_endSceneSlot;
-    const bool owned = current == reinterpret_cast<void*>(&HookEndScene);
-    const bool alreadyRestored = current == reinterpret_cast<void*>(g_originalEndScene);
-    if (owned) {
-        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(g_endSceneSlot),
-            reinterpret_cast<void*>(g_originalEndScene));
+    const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
+    const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
+    if (create9Ex) g_d3d9ExDetected.store(1, std::memory_order_release);
+    if (create9) {
+        IDirect3D9* d3d = create9(D3D_SDK_VERSION);
+        if (d3d) {
+            PatchFactory(d3d, false);
+            d3d->Release();
+            patched = true;
+        }
     }
 
-    DWORD ignored = 0;
-    VirtualProtect(g_endSceneSlot, sizeof(void*), previousProtection, &ignored);
-    if (!owned && !alreadyRestored) return false;
-    g_endSceneSlot = nullptr;
-    return true;
+    if (create9Ex) {
+        IDirect3D9Ex* d3dEx = nullptr;
+        if (SUCCEEDED(create9Ex(D3D_SDK_VERSION, &d3dEx)) && d3dEx) {
+            PatchFactory(d3dEx, true);
+            d3dEx->Release();
+            patched = true;
+        }
+    }
+
+    if (patched) {
+        g_hookInstalled.store(true, std::memory_order_release);
+        g_lastError.store(0, std::memory_order_release);
+    } else {
+        g_lastError.store(2, std::memory_order_release);
+    }
+    return patched;
 }
+
+bool RestorePatches(std::vector<ImportPatch>& patches) {
+    bool success = true;
+    std::lock_guard<std::mutex> lock(g_patchMutex);
+    for (auto iterator = patches.rbegin(); iterator != patches.rend(); ++iterator) {
+        if (!iterator->slot) continue;
+        DWORD previousProtection = 0;
+        if (!VirtualProtect(iterator->slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) {
+            success = false;
+            continue;
+        }
+        if (*iterator->slot == iterator->replacement) {
+            InterlockedExchangePointer(reinterpret_cast<void* volatile*>(iterator->slot), iterator->original);
+        }
+        DWORD ignored = 0;
+        VirtualProtect(iterator->slot, sizeof(void*), previousProtection, &ignored);
+    }
+    patches.clear();
+    return success;
+}
+
+void RemoveHooks() {
+    const bool vtablesRestored = RestorePatches(g_vtablePatches);
+    const bool importsRestored = RestorePatches(g_importPatches);
+    g_hookInstalled.store(false, std::memory_order_release);
+    if (!vtablesRestored || !importsRestored) g_lastError.store(90, std::memory_order_release);
+    if (g_d3d9Module) {
+        FreeLibrary(g_d3d9Module);
+        g_d3d9Module = nullptr;
+    }
+}
+
 
 void InternalWorker() {
     Config config;
