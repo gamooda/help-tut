@@ -668,7 +668,10 @@ void UpdateInternalUi(bool pollModule) {
     if (g_internalStatus) {
         const std::wstring game = gameFound ? L"Game: detected" : L"Game: not detected";
         const std::wstring module = !g_internalLoaded ? L"Internal: unloaded" :
-            (diagnosticsAvailable && diagnostics.hookInstalled ? L"Internal: hooked" : L"Internal: loaded / unhooked");
+            (!diagnosticsAvailable ? L"Internal: diagnostics unavailable" :
+            (!diagnostics.hookInstalled ? L"Internal: unhooked" :
+            (diagnostics.presentCalls == 0 && diagnostics.endSceneCalls == 0 ?
+                L"Internal: hooks installed / waiting for game callbacks" : L"Internal: callbacks active")));
         std::wstring status = game + L" | " + module;
 
         if (g_internalLoaded) {
@@ -696,9 +699,10 @@ void UpdateInternalUi(bool pollModule) {
                 else if (diagnostics.lastError == 90) lastError = L"hook restore failed";
                 else if (diagnostics.lastError == 1) lastError = L"d3d9.dll not found";
                 else if (diagnostics.lastError == 2) lastError = L"D3D9 factory hook failed";
+                else if (diagnostics.lastError == 3) lastError = L"factory ready; waiting for a device hook";
 
                 swprintf_s(details,
-                    L"Present %lu | EndScene %lu | Devices %lu | D3D9Ex %s | Reset %lu\nView %s @ 0x%08lX | engine RVA 0x%08lX | entities %lu | scan %s\nLast error: %s (%lu) | matrix stage %lu | device lost %lu",
+                    L"Present %lu | EndScene %lu | Devices %lu | D3D9Ex %s | Reset %lu\nView %s @ 0x%08lX | engine RVA 0x%08lX | entities %lu | scan %s\nError: %s (%lu) | stage %lu | lost %lu | root RVA 0x%08lX | check +0x%lX | expected 0x%08lX | count +0x%lX | array +0x%lX | matrix +0x%lX",
                     static_cast<unsigned long>(diagnostics.presentCalls),
                     static_cast<unsigned long>(diagnostics.endSceneCalls),
                     static_cast<unsigned long>(diagnostics.deviceCreated), d3d9ex,
@@ -709,7 +713,13 @@ void UpdateInternalUi(bool pollModule) {
                     diagnostics.scanComplete ? L"complete" : L"pending",
                     lastError, static_cast<unsigned long>(diagnostics.lastError),
                     static_cast<unsigned long>(diagnostics.matrixFailureStage),
-                    static_cast<unsigned long>(diagnostics.deviceLost));
+                    static_cast<unsigned long>(diagnostics.deviceLost),
+                    static_cast<unsigned long>(diagnostics.engineViewRootRva),
+                    static_cast<unsigned long>(diagnostics.viewRootCheckOffset),
+                    static_cast<unsigned long>(diagnostics.viewRootExpectedMethodRva),
+                    static_cast<unsigned long>(diagnostics.viewCountOffset),
+                    static_cast<unsigned long>(diagnostics.viewArrayPointerOffset),
+                    static_cast<unsigned long>(diagnostics.viewSingleMatrixOffset));
                 status += L"\n";
                 status += details;
             } else {
