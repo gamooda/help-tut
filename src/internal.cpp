@@ -670,14 +670,30 @@ bool RestorePatches(std::vector<ImportPatch>& patches) {
 }
 
 bool RemoveHooks() {
-    const bool importsRestored = RestorePatches(g_importPatches);
-    while (g_activeFactoryHooks.load(std::memory_order_acquire) != 0) Sleep(1);
-    const bool vtablesRestored = RestorePatches(g_vtablePatches);
-    while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
-    if (!vtablesRestored || !importsRestored) {
+    if (!RestorePatches(g_importPatches)) {
         g_lastError.store(90, std::memory_order_release);
         return false;
     }
+
+    for (int attempt = 0; attempt < 5000 &&
+        g_activeFactoryHooks.load(std::memory_order_acquire) != 0; ++attempt) Sleep(1);
+    if (g_activeFactoryHooks.load(std::memory_order_acquire) != 0) {
+        g_lastError.store(91, std::memory_order_release);
+        return false;
+    }
+
+    if (!RestorePatches(g_vtablePatches)) {
+        g_lastError.store(90, std::memory_order_release);
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 5000 &&
+        g_activeHooks.load(std::memory_order_acquire) != 0; ++attempt) Sleep(1);
+    if (g_activeHooks.load(std::memory_order_acquire) != 0) {
+        g_lastError.store(92, std::memory_order_release);
+        return false;
+    }
+
     g_hookInstalled.store(false, std::memory_order_release);
     if (g_d3d9Module) {
         FreeLibrary(g_d3d9Module);
