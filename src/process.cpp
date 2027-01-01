@@ -324,6 +324,13 @@ std::vector<WorldNpc> ReadHostileNpcs(const ProcessState& state, const Config& c
         if (!ReadProcessMemory(state.handle, reinterpret_cast<LPCVOID>(entity),
             objectData.data(), objectData.size(), &entityBytesRead) || entityBytesRead != objectData.size()) continue;
 
+        if (config.originOffset + sizeof(Vec3) > objectData.size() ||
+            config.collisionMinsOffset + sizeof(Vec3) > objectData.size() ||
+            config.collisionMaxsOffset + sizeof(Vec3) > objectData.size() ||
+            config.healthOffset + sizeof(std::int32_t) > objectData.size() ||
+            config.maxHealthOffset + sizeof(std::int32_t) > objectData.size() ||
+            config.activeWeaponOffset + sizeof(std::uint32_t) > objectData.size()) continue;
+
         WorldNpc npc;
         const auto vtableRva = static_cast<std::uint64_t>(vtable - state.clientBase);
         npc.name = NpcName(vtableRva);
@@ -350,6 +357,10 @@ std::vector<WorldNpc> ReadHostileNpcs(const ProcessState& state, const Config& c
 
         npc.hasHealth = npc.health >= 0 && npc.health <= 100000;
         npc.hasMaxHealth = npc.maxHealth > 0 && npc.maxHealth <= 10000;
+        if (config.armorOffset != 0 && config.armorOffset + sizeof(std::int32_t) <= objectData.size()) {
+            std::memcpy(&npc.armor, objectData.data() + config.armorOffset, sizeof(npc.armor));
+            npc.hasArmor = npc.armor >= 0 && npc.armor <= 10000;
+        }
 
         std::uint32_t activeWeaponHandle = 0xFFFFFFFF;
         std::memcpy(&activeWeaponHandle, objectData.data() + config.activeWeaponOffset, sizeof(activeWeaponHandle));
@@ -417,7 +428,12 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
         if (entity.hasHealth) {
             details = L"HP " + std::to_wstring(entity.health);
             if (entity.hasMaxHealth) details += L"/" + std::to_wstring(entity.maxHealth);
+        } else {
+            details = L"HP —";
         }
+
+        details += L"  |  ARM ";
+        details += entity.hasArmor ? std::to_wstring(entity.armor) : L"—";
 
         if (!entity.weapon.empty()) {
             if (!details.empty()) details += L"  |  ";
