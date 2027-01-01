@@ -336,7 +336,6 @@ void PatchFactory(IDirect3D9* d3d, bool isEx) {
     if (isEx) {
         PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
             reinterpret_cast<void**>(&g_originalCreateDeviceEx));
-        g_d3d9ExDetected.store(1, std::memory_order_release);
     }
 }
 
@@ -586,15 +585,6 @@ bool InstallFactoryHooks() {
 
     const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
     const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
-    if (create9) {
-        IDirect3D9* d3d = create9(D3D_SDK_VERSION);
-        if (d3d) {
-            PatchFactory(d3d, false);
-            d3d->Release();
-            patched = true;
-        }
-    }
-
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
     windowClass.lpfnWndProc = DefWindowProcW;
