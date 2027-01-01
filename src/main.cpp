@@ -1,0 +1,236 @@
+#include "config.hpp"
+#include "process.hpp"
+#include "overlay.hpp"
+
+#include <windows.h>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr int ID_FIND = 1001;
+constexpr int ID_START = 1002;
+constexpr int ID_STOP = 1003;
+constexpr int ID_EXIT = 1004;
+constexpr int ID_HOTKEY = 1005;
+constexpr int ID_TIMER = 1006;
+constexpr int HOTKEY_ID = 2001;
+
+HWND g_mainWindow = nullptr;
+HWND g_gameStatus = nullptr;
+HWND g_offsetStatus = nullptr;
+HWND g_overlayStatus = nullptr;
+HWND g_hotkeyCombo = nullptr;
+HWND g_overlayWindow = nullptr;
+HINSTANCE g_instance = nullptr;
+Config g_config;
+ProcessState g_process;
+bool g_offsetsReady = false;
+bool g_overlayRunning = false;
+bool g_overlayVisible = true;
+UINT g_hotkey = VK_F8;
+
+std::wstring ExecutableDirectory() {
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    path.resize(length);
+    return std::filesystem::path(path).parent_path().wstring();
+}
+
+void SetOverlayStatus() {
+    const wchar_t* state = !g_overlayRunning ? L"Overlay: stopped" : (g_overlayVisible ? L"Overlay: visible" : L"Overlay: hidden");
+    const wchar_t* key = g_hotkey == VK_INSERT ? L"Insert" : L"F8";
+    std::wstring text = std::wstring(state) + L" | Hotkey: " + key;
+    SetWindowTextW(g_overlayStatus, text.c_str());
+}
+
+void FindGame() {
+    if (!AttachProcess(g_process, g_config)) {
+        SetWindowTextW(g_gameStatus, L"Game: synergy.exe not found or access denied");
+        return;
+    }
+    wchar_t text[160]{};
+    swprintf_s(text, L"Game: synergy.exe found | PID %lu", g_process.processId);
+    SetWindowTextW(g_gameStatus, text);
+    if (g_process.moduleBase == 0) {
+        std::wstring module = L"Module not found: ";
+        module += g_config.moduleName;
+        SetWindowTextW(g_offsetStatus, module.c_str());
+    } else if (!g_offsetsReady) {
+        SetWindowTextW(g_offsetStatus, L"Offsets not configured");
+    } else {
+        SetWindowTextW(g_offsetStatus, L"Offsets configured");
+    }
+}
+
+void StopOverlay() {
+    g_overlayRunning = false;
+    g_overlayVisible = false;
+    if (g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
+    CloseProcess(g_process);
+    SetOverlayStatus();
+    SetWindowTextW(g_gameStatus, L"Game: not attached");
+}
+
+void StartOverlay() {
+    if (!g_process.handle) FindGame();
+    if (!g_process.handle) return;
+    if (g_process.moduleBase == 0) {
+        SetWindowTextW(g_offsetStatus, L"Configured module was not found in synergy.exe");
+        return;
+    }
+    if (!g_offsetsReady) {
+        SetWindowTextW(g_offsetStatus, L"Offsets not configured");
+        return;
+    }
+    if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) {
+        SetWindowTextW(g_gameStatus, L"Game process found, but its window is unavailable");
+        return;
+    }
+    if (!g_overlayWindow && !CreateOverlayWindow(g_instance, g_overlayWindow)) {
+        SetWindowTextW(g_overlayStatus, L"Overlay window creation failed");
+        return;
+    }
+    g_overlayRunning = true;
+    g_overlayVisible = true;
+    SetOverlayStatus();
+}
+
+void ToggleOverlay() {
+    if (!g_overlayRunning) return;
+    g_overlayVisible = !g_overlayVisible;
+    if (!g_overlayVisible && g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
+    SetOverlayStatus();
+}
+
+void RegisterSelectedHotkey() {
+    UnregisterHotKey(g_mainWindow, HOTKEY_ID);
+    const int selection = static_cast<int>(SendMessageW(g_hotkeyCombo, CB_GETCURSEL, 0, 0));
+    g_hotkey = selection == 1 ? VK_INSERT : VK_F8;
+    if (!RegisterHotKey(g_mainWindow, HOTKEY_ID, MOD_NOREPEAT, g_hotkey)) {
+        SetWindowTextW(g_overlayStatus, L"Hotkey registration failed");
+        return;
+    }
+    SetOverlayStatus();
+}
+
+void UpdateOverlay() {
+    if (!g_overlayRunning || !g_process.handle) return;
+    if (WaitForSingleObject(g_process.handle, 0) == WAIT_OBJECT_0) {
+        StopOverlay();
+        return;
+    }
+    if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) {
+        g_process.gameWindow = nullptr;
+        EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+            auto* process = reinterpret_cast<ProcessState*>(parameter);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(window, &owner);
+            if (owner == process->processId && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
+                process->gameWindow = window;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&g_process));
+    }
+    if (!g_process.gameWindow) return;
+    RECT client{};
+    if (!GetClientRect(g_process.gameWindow, &client)) return;
+    POINT topLeft{client.left, client.top};
+    POINT bottomRight{client.right, client.bottom};
+    if (!ClientToScreen(g_process.gameWindow, &topLeft) || !ClientToScreen(g_process.gameWindow, &bottomRight)) return;
+    RECT screenBounds{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+    std::vector<EntityMarker> markers;
+    if (g_offsetsReady && g_overlayVisible) {
+        markers = ReadNpcMarkers(g_process, g_config, client.right - client.left, client.bottom - client.top);
+    }
+    for (auto& marker : markers) {
+        OffsetRect(&marker.bounds, screenBounds.left, screenBounds.top);
+    }
+    UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, g_overlayVisible);
+}
+
+void CreateControls(HWND window) {
+    CreateWindowExW(0, L"STATIC", L"Synergy external overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
+    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Game: not found", WS_CHILD | WS_VISIBLE, 24, 62, 470, 24, window, nullptr, g_instance, nullptr);
+    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Offsets not configured", WS_CHILD | WS_VISIBLE, 24, 91, 470, 24, window, nullptr, g_instance, nullptr);
+    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Overlay: stopped | Hotkey: F8", WS_CHILD | WS_VISIBLE, 24, 120, 470, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Find synergy.exe", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(ID_FIND), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 164, 130, 34, window, reinterpret_cast<HMENU>(ID_START), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 164, 130, 34, window, reinterpret_cast<HMENU>(ID_STOP), g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 226, 110, 24, window, nullptr, g_instance, nullptr);
+    g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 221, 120, 150, window, reinterpret_cast<HMENU>(ID_HOTKEY), g_instance, nullptr);
+    SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
+    SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
+    SendMessageW(g_hotkeyCombo, CB_SETCURSEL, 0, 0);
+    CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 365, 276, 85, 32, window, reinterpret_cast<HMENU>(ID_EXIT), g_instance, nullptr);
+}
+
+LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_CREATE) {
+        CreateControls(window);
+        RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F8);
+        SetTimer(window, ID_TIMER, 80, nullptr);
+        return 0;
+    }
+    if (message == WM_COMMAND) {
+        const int identifier = LOWORD(wParam);
+        if (identifier == ID_FIND && HIWORD(wParam) == BN_CLICKED) FindGame();
+        if (identifier == ID_START && HIWORD(wParam) == BN_CLICKED) StartOverlay();
+        if (identifier == ID_STOP && HIWORD(wParam) == BN_CLICKED) StopOverlay();
+        if (identifier == ID_EXIT && HIWORD(wParam) == BN_CLICKED) DestroyWindow(window);
+        if (identifier == ID_HOTKEY && HIWORD(wParam) == CBN_SELCHANGE) RegisterSelectedHotkey();
+        return 0;
+    }
+    if (message == WM_HOTKEY && wParam == HOTKEY_ID) {
+        ToggleOverlay();
+        return 0;
+    }
+    if (message == WM_TIMER && wParam == ID_TIMER) {
+        UpdateOverlay();
+        return 0;
+    }
+    if (message == WM_CLOSE) {
+        DestroyWindow(window);
+        return 0;
+    }
+    if (message == WM_DESTROY) {
+        KillTimer(window, ID_TIMER);
+        UnregisterHotKey(window, HOTKEY_ID);
+        StopOverlay();
+        if (g_overlayWindow) DestroyWindow(g_overlayWindow);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    g_instance = instance;
+    const auto configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
+    g_offsetsReady = LoadConfig(configPath, g_config) && OffsetsConfigured(g_config);
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = MainProcedure;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.lpszClassName = L"SynergyOverlayMainWindow";
+    if (!RegisterClassExW(&windowClass)) return 1;
+
+    g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 520, 370, nullptr, nullptr, instance, nullptr);
+    if (!g_mainWindow) return 1;
+
+    if (!g_offsetsReady) SetWindowTextW(g_offsetStatus, L"Offsets not configured");
+    ShowWindow(g_mainWindow, showCommand);
+    UpdateWindow(g_mainWindow);
+
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return static_cast<int>(message.wParam);
+}
