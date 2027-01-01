@@ -21,6 +21,7 @@ struct ProcessState {
     std::uintptr_t resolvedEntityListOffset = 0;
     std::uintptr_t resolvedViewMatrixOffset = 0;
     bool offsetsResolved = false;
+    std::uint32_t targetPointerSize = 0;
 };
 
 DWORD FindSynergyProcess();
