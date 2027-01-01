@@ -75,19 +75,52 @@ struct FrameSnapshot {
     ScanStats stats;
 };
 
-struct OverlayFrame {
-    RECT bounds{};
-    std::shared_ptr<const FrameSnapshot> snapshot;
-    bool visible = false;
-    BoxStyle style = BoxStyle::ThreeD;
-    std::uint64_t sequence = 0;
+class SnapshotExchange {
+    static constexpr int Dirty = 4;
+    std::array<FrameSnapshot, 3> buffers_{};
+    int back_ = 1;
+    int front_ = 0;
+    std::atomic<int> middle_{2};
+    std::atomic<std::uint64_t> sequence_{0};
+
+public:
+    void Publish(std::vector<EntityMarker> markers, const ScanStats& stats) {
+        auto& frame = buffers_[back_];
+        frame.markers = std::move(markers);
+        frame.stats = stats;
+        const int previous = middle_.exchange(back_ | Dirty, std::memory_order_release);
+        back_ = previous & 3;
+        sequence_.fetch_add(1, std::memory_order_release);
+    }
+
+    const FrameSnapshot& Consume() {
+        int middle = middle_.load(std::memory_order_acquire);
+        while ((middle & Dirty) != 0) {
+            if (middle_.compare_exchange_weak(middle, front_,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                front_ = middle & 3;
+                break;
+            }
+        }
+        return buffers_[front_];
+    }
+
+    std::uint64_t Sequence() const {
+        return sequence_.load(std::memory_order_acquire);
+    }
 };
 
-std::atomic<std::shared_ptr<const FrameSnapshot>> g_frameSnapshot;
-std::atomic<std::shared_ptr<const OverlayFrame>> g_renderFrame;
+SnapshotExchange g_snapshotExchange;
+std::atomic<ScanStats> g_latestStats;
 std::atomic_bool g_renderStop{true};
 std::thread g_renderThread;
-std::uint64_t g_renderSequence = 0;
+std::atomic<std::uint64_t> g_renderVersion{0};
+std::atomic<LONG> g_renderLeft{0};
+std::atomic<LONG> g_renderTop{0};
+std::atomic<LONG> g_renderRight{0};
+std::atomic<LONG> g_renderBottom{0};
+std::atomic_bool g_renderVisible{false};
+std::atomic_int g_renderStyle{1};
 std::wstring g_lastScanStatus;
 std::chrono::steady_clock::time_point g_nextAttachTry{};
 std::chrono::steady_clock::time_point g_nextWindowRefresh{};
@@ -110,31 +143,46 @@ BoxStyle SelectedBoxStyle() {
 }
 
 void PublishSnapshot(std::vector<EntityMarker> markers, const ScanStats& stats) {
-    auto snapshot = std::make_shared<FrameSnapshot>();
-    snapshot->markers = std::move(markers);
-    snapshot->stats = stats;
-    g_frameSnapshot.store(std::move(snapshot), std::memory_order_release);
+    g_snapshotExchange.Publish(std::move(markers), stats);
+    g_latestStats.store(stats, std::memory_order_release);
 }
 
-void PublishRenderFrame(const RECT& bounds, bool visible, std::shared_ptr<const FrameSnapshot> snapshot) {
-    auto frame = std::make_shared<OverlayFrame>();
-    frame->bounds = bounds;
-    frame->visible = visible;
-    frame->snapshot = std::move(snapshot);
-    frame->style = SelectedBoxStyle();
-    frame->sequence = ++g_renderSequence;
-    g_renderFrame.store(std::move(frame), std::memory_order_release);
+void PublishRenderFrame(const RECT& bounds, bool visible) {
+    g_renderVersion.fetch_add(1, std::memory_order_acq_rel);
+    g_renderLeft.store(bounds.left, std::memory_order_relaxed);
+    g_renderTop.store(bounds.top, std::memory_order_relaxed);
+    g_renderRight.store(bounds.right, std::memory_order_relaxed);
+    g_renderBottom.store(bounds.bottom, std::memory_order_relaxed);
+    g_renderVisible.store(visible, std::memory_order_relaxed);
+    g_renderStyle.store(static_cast<int>(SelectedBoxStyle()), std::memory_order_relaxed);
+    g_renderVersion.fetch_add(1, std::memory_order_release);
 }
 
 void OverlayRenderThread() {
-    std::uint64_t lastSequence = 0;
+    std::uint64_t lastRenderVersion = 0;
+    std::uint64_t lastSnapshotVersion = 0;
     while (!g_renderStop.load(std::memory_order_acquire)) {
-        auto frame = g_renderFrame.load(std::memory_order_acquire);
-        if (frame && frame->sequence != lastSequence && g_overlayWindow) {
-            static const std::vector<EntityMarker> emptyMarkers;
-            const auto& markers = frame->snapshot ? frame->snapshot->markers : emptyMarkers;
-            UpdateOverlayWindow(g_overlayWindow, frame->bounds, markers, frame->visible, frame->style);
-            lastSequence = frame->sequence;
+        const std::uint64_t versionStart = g_renderVersion.load(std::memory_order_acquire);
+        if (versionStart != 0 && (versionStart & 1) == 0 && g_overlayWindow) {
+            RECT bounds{
+                g_renderLeft.load(std::memory_order_relaxed),
+                g_renderTop.load(std::memory_order_relaxed),
+                g_renderRight.load(std::memory_order_relaxed),
+                g_renderBottom.load(std::memory_order_relaxed)
+            };
+            const bool visible = g_renderVisible.load(std::memory_order_relaxed);
+            const auto style = g_renderStyle.load(std::memory_order_relaxed) == 0 ?
+                BoxStyle::TwoD : BoxStyle::ThreeD;
+            const std::uint64_t versionEnd = g_renderVersion.load(std::memory_order_acquire);
+            const std::uint64_t snapshotVersion = g_snapshotExchange.Sequence();
+
+            if (versionStart == versionEnd &&
+                (versionEnd != lastRenderVersion || snapshotVersion != lastSnapshotVersion)) {
+                const FrameSnapshot& snapshot = g_snapshotExchange.Consume();
+                UpdateOverlayWindow(g_overlayWindow, bounds, snapshot.markers, visible, style);
+                lastRenderVersion = versionEnd;
+                lastSnapshotVersion = snapshotVersion;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -362,15 +410,14 @@ void StopWorker() {
     PublishSnapshot({}, ScanStats{});
 
     g_lastScanStatus.clear();
-    if (g_overlayWindow) PublishRenderFrame(RECT{}, false, g_frameSnapshot.load(std::memory_order_acquire));
+    if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
     SetOverlayStatus();
     SetWindowTextW(g_scanStatus, L"NPC scan: idle");
 }
 
 void DetachGame(const wchar_t* reason) {
     StopWorker();
-    auto hiddenSnapshot = g_frameSnapshot.load(std::memory_order_acquire);
-    if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(hiddenSnapshot));
+    if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
     CloseProcess(g_process);
     g_gameWasForeground = false;
     g_internalLoaded = false;
@@ -556,8 +603,7 @@ void UpdateOverlay() {
 
     if (g_internalMode) {
         g_workerPaused.store(true, std::memory_order_release);
-        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
-        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(snapshot));
+        if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
         SetWindowTextW(g_offsetStatus, L"Internal mode selected");
         SetScanStatus(ScanStats{});
         return;
@@ -570,8 +616,7 @@ void UpdateOverlay() {
     if (!gameForeground) {
         g_overlayWidth.store(0);
         g_overlayHeight.store(0);
-        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
-        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, snapshot);
+        if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
 
         if (pauseState == PauseState::GameMinimized) {
             SetWindowTextW(g_offsetStatus, L"Paused: game minimized");
@@ -579,7 +624,7 @@ void UpdateOverlay() {
             SetWindowTextW(g_offsetStatus, L"Paused: other app active");
         }
         g_gameWasForeground = false;
-        SetScanStatus(snapshot ? snapshot->stats : ScanStats{});
+        SetScanStatus(g_latestStats.load(std::memory_order_acquire));
         return;
     }
 
@@ -601,9 +646,8 @@ void UpdateOverlay() {
     g_overlayWidth.store(width);
     g_overlayHeight.store(height);
 
-    auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
-    const ScanStats stats = snapshot ? snapshot->stats : ScanStats{};
-    const bool show = g_overlayVisible && stats.matrixValid && snapshot && !snapshot->markers.empty();
+    const ScanStats stats = g_latestStats.load(std::memory_order_acquire);
+    const bool show = g_overlayVisible && stats.matrixValid && stats.projectedEntities > 0;
     if (show && !g_overlayWindow) {
         if (!CreateOverlayWindow(g_instance, g_overlayWindow)) {
             SetWindowTextW(g_offsetStatus, L"Unable to create the transparent game overlay");
@@ -612,7 +656,7 @@ void UpdateOverlay() {
         StartRenderThread();
     }
 
-    if (g_overlayWindow) PublishRenderFrame(screenBounds, show, std::move(snapshot));
+    if (g_overlayWindow) PublishRenderFrame(screenBounds, show);
 
     SetWindowTextW(g_offsetStatus, L"Overlay active");
     SetScanStatus(stats);
