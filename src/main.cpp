@@ -248,6 +248,7 @@ void OverlayWorker() {
             scanStats = {};
             nextEntityScan = clock::time_point{};
             metricsWindowStart = clock::now();
+            previousTickStart = metricsWindowStart;
             matrixTicks = 0;
             markerTicks = 0;
             matrixRate = 0.0;
@@ -273,7 +274,6 @@ void OverlayWorker() {
 
             if (width > 0 && height > 0) {
                 const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, cachedEntities, scanStats);
-                const auto projectionStart = clock::now();
                 markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
                 const auto projectionEnd = clock::now();
                 ++markerTicks;
@@ -345,6 +345,8 @@ void StopWorker() {
 
 void DetachGame(const wchar_t* reason) {
     StopWorker();
+    auto hiddenSnapshot = g_frameSnapshot.load(std::memory_order_acquire);
+    if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(hiddenSnapshot));
     CloseProcess(g_process);
     g_gameWasForeground = false;
     g_overlayWidth.store(0);
