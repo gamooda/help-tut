@@ -24,7 +24,7 @@ struct ProcessState {
     std::uint32_t targetPointerSize = 0;
 };
 
-DWORD FindSynergyProcess();
+DWORD FindSynergyProcess(const std::wstring& moduleName);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
 std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config& config, int width, int height);
