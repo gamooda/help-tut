@@ -68,8 +68,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
-          if ($releases -notcontains "v0.1.6") {
-            gh release create v0.1.6 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.6" --notes "Auto-attaching NPC overlay with life-state/team filtering, zero-health-safe entity display, single-snapshot camera sampling, selectable 2D/3D boxes, and in-game focus gating."
+          if ($releases -notcontains "v0.1.7") {
+            gh release create v0.1.7 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.7" --notes "Automatic hostile AI detection including weaponless scanner NPCs, 16 ms entity refresh, stable origin sampling, and removal of lagging box smoothing."
           }
 
       - name: Publish tagged GitHub Release
