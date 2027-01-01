@@ -325,7 +325,6 @@ void PatchDevice(IDirect3DDevice9* device, bool isEx) {
             reinterpret_cast<void**>(&g_originalPresentEx));
         PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
             reinterpret_cast<void**>(&g_originalResetEx));
-        g_d3d9ExDetected.store(1, std::memory_order_release);
     }
     if (presentHooked || endSceneHooked) g_hookInstalled.store(true, std::memory_order_release);
 }
@@ -437,6 +436,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* sour
 HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex* device, const RECT* source,
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
     EnterHook();
+    g_d3d9ExDetected.store(1, std::memory_order_release);
     g_presentCalls.fetch_add(1, std::memory_order_relaxed);
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
@@ -511,7 +511,6 @@ bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
             } else if (std::strcmp(name, "Direct3DCreate9Ex") == 0) {
                 replacement = reinterpret_cast<void*>(&HookDirect3DCreate9Ex);
                 original = reinterpret_cast<void**>(&g_originalCreate9Ex);
-                g_d3d9ExDetected.store(1, std::memory_order_release);
             }
             if (!replacement) continue;
             auto* slot = reinterpret_cast<void**>(&addresses[thunkIndex].u1.Function);
@@ -587,7 +586,6 @@ bool InstallFactoryHooks() {
 
     const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
     const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
-    if (create9Ex) g_d3d9ExDetected.store(1, std::memory_order_release);
     if (create9) {
         IDirect3D9* d3d = create9(D3D_SDK_VERSION);
         if (d3d) {
