@@ -62,5 +62,9 @@
     "0x78CF34",
     "0x7A8084"
   ],
-  "max_distance": 5000
+  "max_distance": 5000,
+  "show_friendly": false,
+  "box_style": 1,
+  "hotkey": 119,
+  "internal_visible": true
 }
