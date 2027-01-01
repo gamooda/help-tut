@@ -1,6 +1,6 @@
-# SynergyOverlay
+# SynergyOverlay 0.1.9
 
-SynergyOverlay is a read-only external NPC overlay for local Synergy gameplay. It runs as a separate Win32 process and draws through a transparent click-through window. It does not write to game memory, inject code, install hooks, or bypass anti-cheat protections.
+SynergyOverlay is a read-only external NPC overlay for local Synergy gameplay. It runs as a separate Win32 process and reads the game process with `ReadProcessMemory`. It does not inject code, call functions inside the game process, write game memory, install hooks, or bypass anti-cheat protections.
 
 ## Build
 
@@ -18,45 +18,65 @@ The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.js
 1. Start Synergy.
 2. Launch `SynergyOverlay.exe`.
 3. The app detects Synergy automatically and starts its read-only scanner.
-4. The transparent drawing window is created only after a valid in-game camera and supported living NPCs are available.
+4. The transparent drawing window appears when a valid game camera and supported live NPCs are available.
 5. Use F8 or Insert to show or hide the overlay.
 
-There are no Start/Stop controls. If Synergy is not running, the app keeps searching. If the game exits, it detaches and searches again.
+The overlay stays positioned over the Synergy client area while the game window exists and is not minimized. It is not hidden just because another application receives keyboard focus. The overlay does not activate on mouse interaction.
 
-## NPC detection
+## Live update pipeline
 
-The scanner uses the client entity list, verified client vtables, life state, and team number. Generic `C_AI_BaseNPC` instances are treated as hostile only when the replicated team is the Combine team or when they carry a known hostile weapon. Unknown/neutral AI are not automatically classified as enemies.
+- The entity list and NPC class/team checks run every 500 ms.
+- The scan covers the configured entity-list capacity, indices 0 through 4095, even when the current highest index is lower.
+- Found NPC addresses and their per-class netvar offsets are cached.
+- Every worker iteration, targeted at 8 ms, reads the cached entities' origin, collision bounds, life state, health and armor, alongside the view matrix.
+- The view matrix is read twice and accepted only when the two consecutive buffers match.
+- Screen-space smoothing is disabled; boxes use the latest position and matrix snapshot.
+- The UI timer updates the overlay window at approximately 60 Hz.
 
-- NPCs with life state other than alive are ignored.
-- Synergy team 2 is treated as Combine/hostile.
-- Synergy team 3 is treated as Rebels/friendly and is hidden unless the friendly checkbox is enabled.
-- Known concrete classes are labelled as Barnacle, Antlion Guard, Manhack, Gargantua, Strider, Roller Mine, Combine Gunship, Vortigaunt, Barney, or NPC Puppet.
-- The client represents many AI entities through the generic `C_AI_BaseNPC` class. Generic AI are only accepted when their team or active weapon confirms hostility. This avoids treating neutral wildlife and civilians as enemies. Server-side scanner class names are not independently exposed as client RTTI, so generic scanners may be labelled by their confirmed team/weapon rather than a distinct scanner classname.
+The game renderer and the external process do not share a frame fence. Double-reading the matrix prevents accepting a torn buffer when the two reads disagree, but does not synchronize the overlay to the game's Present call.
 
-The supplied client DLL does not expose a separate client RTTI type for every server-side NPC classname. The labels for generic AI entities are therefore based on replicated team/weapon data rather than an invented classname.
+## NPC classification
 
-## Overlay controls
+The scanner uses the client entity list, vtable/RTTI data, the client `ClientClass` list and network table names, plus the replicated team number.
 
-- **Show friendly / neutral NPCs** adds supported friendly NPCs to the overlay.
-- **2D box** draws a screen-space rectangle around projected bounds.
-- **3D box** projects the eight collision-bound corners and draws the twelve box edges. Edges are clipped against the camera near plane.
-- Green boxes identify hostile NPCs; blue boxes identify friendly NPCs.
-- The scan line reports readable entity slots, pointers, client-module vtables, class matches, valid living NPCs, and projected boxes.
+- Team 2 is treated as hostile.
+- Team 3 is treated as friendly.
+- Network class names containing Scanner, CityScanner, Manhack, Strider, Metropolice, Combine, Antlion, Barnacle, Gunship, RollerMine and related hostile class identifiers are treated as hostile.
+- Known concrete vtables remain supported as a fallback.
+- Generic `C_AI_BaseNPC` is not automatically treated as hostile. Without a hostile class identifier or team 2, it still requires a known hostile weapon.
+- Unknown and neutral AI are not classified as enemies merely because they use the generic AI vtable.
 
-## Stability and focus
+The class list is found through the client DLL's exported interface registry. The interface object and `GetAllClasses` method are resolved by reading the module's memory and parsing its code/data references. No remote function is executed. `ClientClass` and nested `RecvTable/RecvProp` structures are traversed with pointer, count and depth checks.
 
-The camera matrix is sampled independently at approximately 120 Hz. Entity snapshots refresh every 250 ms to avoid repeatedly scanning the full entity list. Projected boxes are stabilized between snapshots. Very small valid projected boxes are retained so distant NPCs are less likely to disappear.
+The supplied client DLL does not expose a unique client-side class name for every server-side NPC. If a server-only class such as a particular Scanner variant is represented client-side only as generic AI, its network name may not distinguish it from other AI. In that case it still requires a team or known hostile-weapon confirmation.
 
-The overlay is visible only while the Synergy process owns the foreground window. It is hidden on Alt+Tab, when the game is minimized, or when no valid live NPC boxes are available. The transparent window is created only after in-game entities have been detected, so the main menu does not trigger overlay rendering.
+## Netvars and displayed data
 
-## Displayed data
+Netvar offsets are discovered per ClientClass by traversing its RecvTable tree. The scanner looks for:
 
-- NPC label based on the verified class or generic AI team/weapon classification.
-- Health is shown only when a positive client-side value is available. The supplied client DLL exposes `m_iHealth` in player/player-resource data, but no verified common health field for generic `C_AI_BaseNPC`; unsupported NPCs therefore show `HP —`. A zero value does not remove the NPC box because life-state filtering is separate.
-- Active weapon is shown when its entity handle resolves to a known weapon class.
-- Armor displays as unavailable. The supplied client/server binaries do not establish a verified common replicated NPC armor field, so the app does not reuse a player-only offset.
-- Maximum health is not displayed; the previous offset produced invalid values.
+- `m_iHealth`
+- `m_iMaxHealth`
+- `m_lifeState`
+- `m_iTeamNum`
+- `m_hActiveWeapon`
+- `m_ArmorValue` or `m_iArmor`
+
+Health is read only when the matched class's RecvTable exposes `m_iHealth`. Maximum health is shown when `m_iMaxHealth` is also available. The scanner does not reuse a player-only health offset for generic NPCs.
+
+Armor is shown only when the matched class exposes an armor property. NPCs without an armor netvar do not display an ARM field. No player-only armor offset is applied to them. If a health read fails or returns an invalid value, the label displays `HP —`.
+
+## Collision bounds and projection
+
+Origin and collision bounds use the configured entity offsets. Invalid, non-finite, inverted or extreme bounds are rejected. The minimum vertical size threshold is 0.25 world units, so small Scanner bounds are not removed by the former 4-unit cutoff. Projection clips box edges against the camera near plane and keeps small distant screen-space boxes.
+
+The scan status reports slots, non-null pointers, module vtables, class matches, team matches, life-state passes, valid bounding boxes, hostile/friendly matches, visible entities, projected boxes, ClientClass count and the number of classes exposing health/armor netvars.
+
+## Window and DPI behavior
+
+The overlay uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, returns `HTTRANSPARENT` for `WM_NCHITTEST`, and returns `MA_NOACTIVATE` for `WM_MOUSEACTIVATE`.
+
+A Per-Monitor V2 DPI manifest is embedded in the executable. The overlay bounds are calculated from `GetClientRect` and `ClientToScreen` in the process's per-monitor DPI context.
 
 ## Scope
 
-The process handle requests `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. There is no `PROCESS_VM_WRITE`, remote thread creation, DLL injection, memory patching, kernel driver, network code, stealth behavior, or anti-cheat bypass.
+The process handle requests `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. There is no `PROCESS_VM_WRITE`, remote thread creation, DLL injection, memory patching, kernel driver, network code, or anti-cheat bypass.
