@@ -15,6 +15,7 @@
 #include <cmath>
 #include <utility>
 #include <commctrl.h>
+#include <mmsystem.h>
 #include <fstream>
 #include <cctype>
 #include <iterator>
@@ -192,6 +193,8 @@ void OverlayWorker() {
             metricsWindowStart = clock::now();
             matrixTicks = 0;
             markerTicks = 0;
+            matrixRate = 0.0;
+            markerRate = 0.0;
             wasPaused = false;
         }
 
@@ -570,6 +573,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
+    timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
     g_offsetsReady = LoadConfig(g_configPath, g_config) && OffsetsConfigured(g_config);
     g_maxDistance.store(std::clamp(g_config.maxDistance, 0.0f, 20000.0f));
@@ -605,5 +609,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         DispatchMessageW(&message);
     }
 
+    timeEndPeriod(1);
     return static_cast<int>(message.wParam);
 }
