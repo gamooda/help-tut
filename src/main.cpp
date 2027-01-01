@@ -95,44 +95,6 @@ void SetScanStatus(const ScanStats& stats) {
     }
 }
 
-std::vector<EntityMarker> StabilizeMarkers(
-    const std::vector<EntityMarker>& previous,
-    const std::vector<EntityMarker>& current,
-    int width,
-    int height) {
-    std::vector<EntityMarker> result = current;
-    const LONG maxDelta = static_cast<LONG>(std::max(width, height) / 5);
-
-    for (auto& marker : result) {
-        const auto previousIt = std::find_if(previous.begin(), previous.end(),
-            [&](const EntityMarker& value) { return value.identity == marker.identity; });
-        if (previousIt == previous.end() || marker.edgeCount != previousIt->edgeCount) continue;
-
-        LONG largestDelta = 0;
-        for (std::size_t point = 0; point < marker.edgeCount; ++point) {
-            largestDelta = std::max(largestDelta, std::abs(marker.edges[point].x - previousIt->edges[point].x));
-            largestDelta = std::max(largestDelta, std::abs(marker.edges[point].y - previousIt->edges[point].y));
-        }
-        if (largestDelta > maxDelta) continue;
-
-        for (std::size_t point = 0; point < marker.edgeCount; ++point) {
-            marker.edges[point].x = static_cast<LONG>(std::lround(
-                static_cast<double>(marker.edges[point].x) * 0.78 +
-                static_cast<double>(previousIt->edges[point].x) * 0.22));
-            marker.edges[point].y = static_cast<LONG>(std::lround(
-                static_cast<double>(marker.edges[point].y) * 0.78 +
-                static_cast<double>(previousIt->edges[point].y) * 0.22));
-        }
-
-        marker.bounds.left = static_cast<LONG>(std::lround(marker.bounds.left * 0.78 + previousIt->bounds.left * 0.22));
-        marker.bounds.top = static_cast<LONG>(std::lround(marker.bounds.top * 0.78 + previousIt->bounds.top * 0.22));
-        marker.bounds.right = static_cast<LONG>(std::lround(marker.bounds.right * 0.78 + previousIt->bounds.right * 0.22));
-        marker.bounds.bottom = static_cast<LONG>(std::lround(marker.bounds.bottom * 0.78 + previousIt->bounds.bottom * 0.22));
-    }
-
-    return result;
-}
-
 void OverlayWorker() {
     using clock = std::chrono::steady_clock;
     auto nextEntityRead = clock::now();
@@ -141,7 +103,6 @@ void OverlayWorker() {
     bool hasGoodMatrix = false;
     float lastGoodMatrix[16]{};
     std::vector<WorldNpc> entities;
-    std::vector<EntityMarker> previousMarkers;
     ScanStats scanStats{};
 
     while (!g_workerStop.load()) {
@@ -153,7 +114,7 @@ void OverlayWorker() {
             std::copy(std::begin(matrix), std::end(matrix), std::begin(lastGoodMatrix));
             lastGoodMatrixTime = now;
             hasGoodMatrix = true;
-        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(45)) {
+        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(16)) {
             std::copy(std::begin(lastGoodMatrix), std::end(lastGoodMatrix), std::begin(matrix));
             matrixValid = true;
         }
@@ -161,7 +122,7 @@ void OverlayWorker() {
         if (matrixValid) {
             if (now >= nextEntityRead) {
                 entities = ReadNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), scanStats);
-                nextEntityRead = now + std::chrono::milliseconds(250);
+                nextEntityRead = now + std::chrono::milliseconds(16);
             }
 
             const int width = g_overlayWidth.load();
@@ -169,8 +130,6 @@ void OverlayWorker() {
 
             if (width > 0 && height > 0) {
                 auto markers = ProjectNpcMarkers(entities, matrix, width, height);
-                markers = StabilizeMarkers(previousMarkers, markers, width, height);
-                previousMarkers = markers;
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
 
@@ -183,15 +142,15 @@ void OverlayWorker() {
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = 0;
                 g_latestScanStats = scanStats;
-                previousMarkers.clear();
+                
             }
-        } else if (!hasGoodMatrix || now - lastGoodMatrixTime > std::chrono::milliseconds(120)) {
+        } else if (!hasGoodMatrix || now - lastGoodMatrixTime > std::chrono::milliseconds(32)) {
             std::lock_guard<std::mutex> lock(g_markersMutex);
             g_latestMarkers.clear();
             scanStats.matrixValid = false;
             scanStats.projectedEntities = 0;
             g_latestScanStats = scanStats;
-            previousMarkers.clear();
+            
         }
 
         nextFrame += std::chrono::milliseconds(8);
