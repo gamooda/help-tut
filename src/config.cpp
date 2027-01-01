@@ -86,8 +86,10 @@ bool LoadConfig(const std::wstring& path, Config& config) {
 }
 
 bool OffsetsConfigured(const Config& config) {
-    return config.entityListOffset != 0 &&
-           config.viewMatrixOffset != 0 &&
+    const bool hasEntityList = config.entityListOffset != 0 || (config.patternScanEnabled && !config.entityListPattern.empty());
+    const bool hasViewMatrix = config.viewMatrixOffset != 0 || (config.patternScanEnabled && !config.viewMatrixPattern.empty());
+    return hasEntityList &&
+           hasViewMatrix &&
            config.npcFlagOffset != 0 &&
            config.npcFlagMask != 0 &&
            config.originOffset != 0 &&
