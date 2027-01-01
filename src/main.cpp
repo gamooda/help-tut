@@ -1005,6 +1005,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
         StopWorker();
         StopRenderThread();
         CloseProcess(g_process);
+        CloseInternalSettings();
         if (g_overlayWindow) DestroyWindow(g_overlayWindow);
         PostQuitMessage(0);
         return 0;
@@ -1026,6 +1027,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_hotkey = g_config.hotkey == VK_INSERT ? VK_INSERT : VK_F8;
     g_internalMode = g_config.renderMode == 1;
     g_internalVisible = g_config.internalVisible;
+    InitializeInternalSettings();
     INITCOMMONCONTROLSEX controls{};
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_BAR_CLASSES;
