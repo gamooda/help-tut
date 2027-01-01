@@ -379,26 +379,59 @@ void UpdateDistanceFromControl(bool save) {
     if (save || g_internalMode) SaveMaxDistance();
 }
 
+void FullScanWorker() {
+    using clock = std::chrono::steady_clock;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    auto nextScan = clock::now();
+
+    while (!g_scanWorkerStop.load(std::memory_order_acquire)) {
+        if (g_workerPaused.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            nextScan = clock::now() + std::chrono::milliseconds(500);
+            continue;
+        }
+
+        const auto scanStart = clock::now();
+        ScanStats freshStats{};
+        auto freshEntities = ScanNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), freshStats);
+        const auto scanEnd = clock::now();
+        const double scanMs = std::chrono::duration<double, std::milli>(scanEnd - scanStart).count();
+        freshStats.scanDurationMs = scanMs;
+
+        if (freshStats.scanComplete) {
+            auto nextCache = std::make_shared<const std::vector<CachedNpc>>(std::move(freshEntities));
+            g_cachedEntities.store(std::move(nextCache), std::memory_order_release);
+            g_fullScanStats.store(freshStats, std::memory_order_release);
+        } else if (!g_cachedEntities.load(std::memory_order_acquire)) {
+            g_fullScanStats.store(freshStats, std::memory_order_release);
+        }
+
+        if (scanMs > 2.0) WriteSpikeLog(L"full_scan", scanMs);
+
+        nextScan += std::chrono::milliseconds(500);
+        if (nextScan <= scanEnd) nextScan = scanEnd + std::chrono::milliseconds(500);
+        std::this_thread::sleep_until(nextScan);
+    }
+}
+
 void OverlayWorker() {
     using clock = std::chrono::steady_clock;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    auto nextEntityScan = clock::now();
     auto nextFrame = clock::now();
-    auto metricsWindowStart = clock::now();
-    auto previousTickStart = metricsWindowStart;
+    auto metricsWindowStart = nextFrame;
+    auto previousTickStart = nextFrame;
     std::uint64_t matrixTicks = 0;
     std::uint64_t markerTicks = 0;
+    std::uint64_t skippedFrames = 0;
     double matrixRate = 0.0;
     double markerRate = 0.0;
+    double maxTickMs = 0.0;
     bool wasPaused = false;
-    std::vector<CachedNpc> cachedEntities;
-    ScanStats scanStats{};
 
-    while (!g_workerStop.load()) {
-        if (g_workerPaused.load()) {
+    while (!g_workerStop.load(std::memory_order_acquire)) {
+        if (g_workerPaused.load(std::memory_order_acquire)) {
             if (!wasPaused) {
-                ScanStats pausedStats{};
-                PublishSnapshot({}, pausedStats);
+                PublishSnapshot({}, ScanStats{});
                 wasPaused = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -407,9 +440,6 @@ void OverlayWorker() {
         }
 
         if (wasPaused) {
-            cachedEntities.clear();
-            scanStats = {};
-            nextEntityScan = clock::time_point{};
             metricsWindowStart = clock::now();
             previousTickStart = metricsWindowStart;
             matrixTicks = 0;
@@ -421,28 +451,36 @@ void OverlayWorker() {
 
         const auto tickStart = clock::now();
         float matrix[16]{};
-        const bool matrixValid = ReadWorldToScreenMatrix(g_process, g_config, matrix);
-        const auto matrixReadTime = clock::now();
+        MatrixDiagnostics matrixDiagnostics{};
+        const auto matrixStart = clock::now();
+        const bool matrixValid = ReadWorldToScreenMatrix(g_process, g_config, matrix, &matrixDiagnostics);
+        const auto matrixEnd = clock::now();
+        const double matrixMs = std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count();
         if (matrixValid) ++matrixTicks;
 
-        if (tickStart >= nextEntityScan) {
-            cachedEntities = ScanNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), scanStats);
-            nextEntityScan = tickStart + std::chrono::milliseconds(500);
-        }
-
+        const auto cached = g_cachedEntities.load(std::memory_order_acquire);
+        ScanStats scanStats = g_fullScanStats.load(std::memory_order_acquire);
         std::vector<EntityMarker> markers;
-        if (matrixValid) {
-            const int width = g_overlayWidth.load();
-            const int height = g_overlayHeight.load();
+        double npcReadMs = 0.0;
+        double projectionMs = 0.0;
 
+        if (matrixValid && cached && !cached->empty()) {
+            const int width = g_overlayWidth.load(std::memory_order_acquire);
+            const int height = g_overlayHeight.load(std::memory_order_acquire);
             if (width > 0 && height > 0) {
-                const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, cachedEntities, scanStats);
+                const auto npcReadStart = clock::now();
+                const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, *cached, scanStats);
+                const auto npcReadEnd = clock::now();
+                npcReadMs = std::chrono::duration<double, std::milli>(npcReadEnd - npcReadStart).count();
+
+                const auto projectionStart = clock::now();
                 markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
                 const auto projectionEnd = clock::now();
+                projectionMs = std::chrono::duration<double, std::milli>(projectionEnd - projectionStart).count();
                 ++markerTicks;
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
-                scanStats.matrixAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - matrixReadTime).count();
+                scanStats.matrixAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - matrixEnd).count();
                 scanStats.drawAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - tickStart).count();
             } else {
                 scanStats.matrixValid = true;
@@ -450,13 +488,41 @@ void OverlayWorker() {
                 scanStats.validEntities = 0;
             }
         } else {
-            scanStats.matrixValid = false;
+            scanStats.matrixValid = matrixValid;
             scanStats.projectedEntities = 0;
-            scanStats.validEntities = 0;
+            if (!cached || cached->empty()) scanStats.validEntities = 0;
             scanStats.matrixAgeMs = 0.0;
             scanStats.drawAgeMs = 0.0;
         }
 
+        const auto tickEnd = clock::now();
+        const double tickMs = std::chrono::duration<double, std::milli>(tickEnd - tickStart).count();
+        maxTickMs = std::max(maxTickMs, tickMs);
+        scanStats.matrixTicksPerSecond = matrixRate;
+        scanStats.markerTicksPerSecond = markerRate;
+        scanStats.frameTimeMs = std::chrono::duration<double, std::milli>(tickStart - previousTickStart).count();
+        scanStats.matrixDurationMs = matrixMs;
+        scanStats.npcReadDurationMs = npcReadMs;
+        scanStats.maxTickMs = maxTickMs;
+        scanStats.skippedFrames = skippedFrames;
+        scanStats.windowUpdateMs = g_windowUpdateMs.load(std::memory_order_acquire);
+        scanStats.spikeOperation = 0;
+
+        if (tickMs > 2.0) {
+            if (matrixMs >= npcReadMs && matrixMs >= projectionMs) {
+                scanStats.spikeOperation = 2;
+                WriteSpikeLog(L"matrix_read", matrixMs);
+            } else if (npcReadMs >= projectionMs) {
+                scanStats.spikeOperation = 3;
+                WriteSpikeLog(L"npc_read", npcReadMs);
+            } else {
+                scanStats.spikeOperation = 4;
+                WriteSpikeLog(L"projection", projectionMs);
+            }
+        }
+
+        previousTickStart = tickStart;
+        PublishSnapshot(std::move(markers), scanStats);
         const auto metricsNow = clock::now();
         const double metricsSeconds = std::chrono::duration<double>(metricsNow - metricsWindowStart).count();
         if (metricsSeconds >= 1.0) {
@@ -467,38 +533,42 @@ void OverlayWorker() {
             metricsWindowStart = metricsNow;
         }
 
-        scanStats.matrixTicksPerSecond = matrixRate;
-        scanStats.markerTicksPerSecond = markerRate;
-        scanStats.frameTimeMs = std::chrono::duration<double, std::milli>(tickStart - previousTickStart).count();
-        previousTickStart = tickStart;
-        PublishSnapshot(std::move(markers), scanStats);
-
-        const auto afterWork = clock::now();
         nextFrame += std::chrono::milliseconds(4);
-        if (nextFrame <= afterWork) nextFrame = afterWork + std::chrono::milliseconds(1);
+        if (nextFrame <= tickEnd) {
+            const auto lateMs = std::chrono::duration_cast<std::chrono::milliseconds>(tickEnd - nextFrame).count();
+            skippedFrames += static_cast<std::uint64_t>(1 + std::max<std::int64_t>(0, lateMs / 4));
+            nextFrame = tickEnd + std::chrono::milliseconds(4);
+        }
         std::this_thread::sleep_until(nextFrame);
     }
 }
-
 void StartWorker() {
     if (g_overlayRunning || !g_process.handle) return;
 
     PublishSnapshot({}, ScanStats{});
+    g_cachedEntities.store(std::make_shared<const std::vector<CachedNpc>>(), std::memory_order_release);
+    g_fullScanStats.store(ScanStats{}, std::memory_order_release);
 
     g_overlayRunning = true;
     g_overlayVisible = true;
     g_workerStop.store(false);
+    g_scanWorkerStop.store(false);
     g_workerPaused.store(false);
+    g_scanWorker = std::thread(FullScanWorker);
     g_worker = std::thread(OverlayWorker);
     SetOverlayStatus();
 }
 
 void StopWorker() {
-    g_workerStop.store(true);
+    g_workerStop.store(true, std::memory_order_release);
+    g_scanWorkerStop.store(true, std::memory_order_release);
+    if (g_scanWorker.joinable()) g_scanWorker.join();
     if (g_worker.joinable()) g_worker.join();
     g_overlayRunning = false;
 
     PublishSnapshot({}, ScanStats{});
+    g_cachedEntities.store(std::make_shared<const std::vector<CachedNpc>>(), std::memory_order_release);
+    g_fullScanStats.store(ScanStats{}, std::memory_order_release);
 
     g_lastScanStatus.clear();
     if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
