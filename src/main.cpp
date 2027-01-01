@@ -47,11 +47,11 @@ void SetOverlayStatus() {
 
 void FindGame() {
     if (!AttachProcess(g_process, g_config)) {
-        SetWindowTextW(g_gameStatus, L"Game: synergy.exe not found or access denied");
+        SetWindowTextW(g_gameStatus, L"Game client process not found or access denied");
         return;
     }
     wchar_t text[160]{};
-    swprintf_s(text, L"Game: synergy.exe found | PID %lu", g_process.processId);
+    swprintf_s(text, L"Synergy client found | PID %lu | %s", g_process.processId, g_process.targetPointerSize == 8 ? L"x64" : L"x86");
     SetWindowTextW(g_gameStatus, text);
     if (g_process.moduleBase == 0) {
         std::wstring module = L"Module not found: ";
@@ -77,7 +77,7 @@ void StartOverlay() {
     if (!g_process.handle) FindGame();
     if (!g_process.handle) return;
     if (g_process.moduleBase == 0) {
-        SetWindowTextW(g_offsetStatus, L"Configured module was not found in synergy.exe");
+        SetWindowTextW(g_offsetStatus, L"Synergy client module was not found in the selected process");
         return;
     }
     if (!g_offsetsReady) {
@@ -161,7 +161,7 @@ void CreateControls(HWND window) {
     g_gameStatus = CreateWindowExW(0, L"STATIC", L"Game: not found", WS_CHILD | WS_VISIBLE, 24, 62, 470, 24, window, nullptr, g_instance, nullptr);
     g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Offsets not configured", WS_CHILD | WS_VISIBLE, 24, 91, 470, 24, window, nullptr, g_instance, nullptr);
     g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Overlay: stopped | Hotkey: F8", WS_CHILD | WS_VISIBLE, 24, 120, 470, 24, window, nullptr, g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Find synergy.exe", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FIND)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Find Synergy game", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FIND)), g_instance, nullptr);
     CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_START)), g_instance, nullptr);
     CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_STOP)), g_instance, nullptr);
     CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 226, 110, 24, window, nullptr, g_instance, nullptr);
