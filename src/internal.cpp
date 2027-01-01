@@ -330,13 +330,14 @@ bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
         reinterpret_cast<void**>(&g_originalEndScene));
     PatchVtable(device, 16, reinterpret_cast<void*>(&HookReset),
         reinterpret_cast<void**>(&g_originalReset));
+    bool presentExHooked = false;
     if (isEx) {
-        PatchVtable(device, 121, reinterpret_cast<void*>(&HookPresentEx),
+        presentExHooked = PatchVtable(device, 121, reinterpret_cast<void*>(&HookPresentEx),
             reinterpret_cast<void**>(&g_originalPresentEx));
         PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
             reinterpret_cast<void**>(&g_originalResetEx));
     }
-    const bool installed = presentHooked || endSceneHooked;
+    const bool installed = presentHooked || endSceneHooked || presentExHooked;
     if (installed) g_hookInstalled.store(true, std::memory_order_release);
     return installed;
 }
