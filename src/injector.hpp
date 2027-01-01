@@ -1,0 +1,8 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+
+bool IsInternalLoaded(DWORD processId);
+bool InjectInternal(DWORD processId, const std::wstring& dllPath);
+bool UnloadInternal(DWORD processId, const std::wstring& dllPath);
