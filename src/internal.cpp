@@ -219,8 +219,10 @@ void RenderFrame(IDirect3DDevice9* device) {
 HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
     g_activeHooks.fetch_add(1, std::memory_order_acq_rel);
     if (!g_stop.load(std::memory_order_acquire)) RenderFrame(device);
+    const EndSceneFunction original = g_originalEndScene;
+    const HRESULT result = original ? original(device) : D3D_OK;
     g_activeHooks.fetch_sub(1, std::memory_order_acq_rel);
-    return g_originalEndScene ? g_originalEndScene(device) : D3D_OK;
+    return result;
 }
 
 bool InstallEndSceneHook() {
@@ -292,7 +294,6 @@ void RemoveEndSceneHook() {
         VirtualProtect(g_endSceneSlot, sizeof(void*), previousProtection, &ignored);
     }
     g_endSceneSlot = nullptr;
-    g_originalEndScene = nullptr;
 }
 
 void InternalWorker() {
@@ -371,6 +372,7 @@ void StopInternal() {
     for (int attempt = 0; attempt < 200 && g_activeHooks.load(std::memory_order_acquire) != 0; ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    g_originalEndScene = nullptr;
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
 }
