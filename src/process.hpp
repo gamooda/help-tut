@@ -9,6 +9,7 @@
 #include <vector>
 
 struct EntityMarker {
+    std::uintptr_t identity = 0;
     RECT bounds{};
     std::array<POINT, 24> edges{};
     std::uint8_t edgeCount = 0;
@@ -18,17 +19,15 @@ struct EntityMarker {
 };
 
 struct WorldNpc {
+    std::uintptr_t identity = 0;
     std::array<float, 3> origin{};
     std::array<float, 3> mins{};
     std::array<float, 3> maxs{};
     std::wstring name;
     std::wstring weapon;
     std::int32_t health = 0;
-    std::int32_t maxHealth = 0;
-    std::int32_t armor = 0;
+    std::int32_t team = 0;
     bool hasHealth = false;
-    bool hasMaxHealth = false;
-    bool hasArmor = false;
     bool friendly = false;
 };
 
