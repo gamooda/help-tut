@@ -20,6 +20,12 @@ struct InternalDiagnostics {
     std::uint32_t matrixRva = 0;
     std::uint32_t scanComplete = 0;
     std::uint32_t deviceLost = 0;
+    std::uint32_t engineViewRootRva = 0;
+    std::uint32_t viewRootCheckOffset = 0;
+    std::uint32_t viewRootExpectedMethodRva = 0;
+    std::uint32_t viewCountOffset = 0;
+    std::uint32_t viewArrayPointerOffset = 0;
+    std::uint32_t viewSingleMatrixOffset = 0;
 };
 
 struct InternalSharedSettings {
