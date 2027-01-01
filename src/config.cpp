@@ -65,9 +65,9 @@ std::vector<std::uint64_t> ReadNumberArray(const std::string& json, const std::s
     std::string item;
     while (std::getline(stream, item, ',')) {
         try {
-            const auto first = item.find_first_not_of(" \\t\\r\\n\\\"");
+            const auto first = item.find_first_not_of(" \t\r\n\\\"");
             if (first == std::string::npos) continue;
-            const auto last = item.find_last_not_of(" \\t\\r\\n\\\"");
+            const auto last = item.find_last_not_of(" \t\r\n\\\"");
             values.push_back(std::stoull(item.substr(first, last - first + 1), nullptr, 0));
         } catch (...) {
             return {};
