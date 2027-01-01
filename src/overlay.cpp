@@ -25,6 +25,8 @@ bool SameMarkers(const std::vector<EntityMarker>& left, const std::vector<Entity
         if (left[index].name != right[index].name) return false;
         if (left[index].details != right[index].details) return false;
         if (left[index].friendly != right[index].friendly) return false;
+        if (left[index].use2D != right[index].use2D) return false;
+        if (left[index].showLabel != right[index].showLabel) return false;
         for (std::size_t point = 0; point < left[index].edgeCount; ++point) {
             if (left[index].edges[point].x != right[index].edges[point].x ||
                 left[index].edges[point].y != right[index].edges[point].y) return false;
@@ -68,7 +70,7 @@ LRESULT CALLBACK OverlayProcedure(HWND window, UINT message, WPARAM wParam, LPAR
             HPEN selectedPen = marker.friendly ? g_friendlyPen : g_hostilePen;
             HGDIOBJ oldPen = selectedPen ? SelectObject(dc, selectedPen) : nullptr;
 
-            if (g_boxStyle == BoxStyle::TwoD) {
+            if (g_boxStyle == BoxStyle::TwoD || marker.use2D) {
                 Rectangle(dc, marker.bounds.left, marker.bounds.top, marker.bounds.right, marker.bounds.bottom);
             } else {
                 for (std::size_t point = 0; point + 1 < marker.edgeCount; point += 2) {
@@ -79,20 +81,15 @@ LRESULT CALLBACK OverlayProcedure(HWND window, UINT message, WPARAM wParam, LPAR
 
             if (oldPen) SelectObject(dc, oldPen);
 
-            RECT nameRect = marker.bounds;
-            nameRect.left -= 60;
-            nameRect.right += 60;
-            nameRect.top -= 23;
-            nameRect.bottom = nameRect.top + 20;
-            DrawOutlinedText(dc, marker.name, nameRect, marker.friendly ? RGB(110, 190, 255) : RGB(242, 246, 255));
-
-            if (!marker.details.empty()) {
-                RECT detailsRect = marker.bounds;
-                detailsRect.left -= 90;
-                detailsRect.right += 90;
-                detailsRect.top = marker.bounds.bottom + 1;
-                detailsRect.bottom = detailsRect.top + 18;
-                DrawOutlinedText(dc, marker.details, detailsRect, marker.friendly ? RGB(110, 190, 255) : RGB(242, 246, 255));
+            if (marker.showLabel) {
+                std::wstring label = marker.name;
+                if (!marker.details.empty()) label += L"  |  " + marker.details;
+                RECT labelRect = marker.bounds;
+                labelRect.left -= 180;
+                labelRect.right += 180;
+                labelRect.top -= 22;
+                labelRect.bottom = labelRect.top + 18;
+                DrawOutlinedText(dc, label, labelRect, marker.friendly ? RGB(110, 190, 255) : RGB(242, 246, 255));
             }
         }
 
