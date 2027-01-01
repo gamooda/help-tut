@@ -16,6 +16,8 @@ struct EntityMarker {
     std::wstring name;
     std::wstring details;
     bool friendly = false;
+    bool use2D = false;
+    bool showLabel = true;
 };
 
 struct NetvarOffsets {
@@ -53,6 +55,7 @@ struct WorldNpc {
     bool hasMaxHealth = false;
     bool hasArmor = false;
     bool friendly = false;
+    std::uint64_t healthOffset = 0;
 };
 
 struct ScanStats {
@@ -71,6 +74,15 @@ struct ScanStats {
     std::int32_t clientClasses = 0;
     std::int32_t netvarHealth = 0;
     std::int32_t netvarArmor = 0;
+    std::int32_t healthSample = 0;
+    std::int32_t healthReadCount = 0;
+    std::uint64_t healthOffset = 0;
+    double matrixTicksPerSecond = 0.0;
+    double markerTicksPerSecond = 0.0;
+    double matrixAgeMs = 0.0;
+    double drawAgeMs = 0.0;
+    bool healthSampleSet = false;
+    bool healthHasValue = false;
     bool indexRead = false;
     bool entityListRead = false;
     bool matrixValid = false;
@@ -95,4 +107,4 @@ void CloseProcess(ProcessState& state);
 bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]);
 std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats);
 std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Config& config, const std::vector<CachedNpc>& cached, ScanStats& stats);
-std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height);
+std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height, float maxDistance);
