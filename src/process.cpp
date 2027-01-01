@@ -808,7 +808,26 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
     }
 
     stats.entityListRead = stats.slotsRead > 0;
-    auto classMetadata = ReadClientClassMetadata(state.handle, state, config, stats);
+    static DWORD metadataProcessId = 0;
+    static std::uintptr_t metadataClientBase = 0;
+    static std::uint32_t metadataClientSize = 0;
+    static std::unordered_map<std::string, ClientClassInfo> cachedClassMetadata;
+    static std::int32_t cachedNetvarHealth = 0;
+    static std::int32_t cachedNetvarArmor = 0;
+    if (metadataProcessId != state.processId || metadataClientBase != state.clientBase ||
+        metadataClientSize != state.clientSize || cachedClassMetadata.empty()) {
+        ScanStats metadataStats{};
+        cachedClassMetadata = ReadClientClassMetadata(state.handle, state, config, metadataStats);
+        metadataProcessId = state.processId;
+        metadataClientBase = state.clientBase;
+        metadataClientSize = state.clientSize;
+        cachedNetvarHealth = metadataStats.netvarHealth;
+        cachedNetvarArmor = metadataStats.netvarArmor;
+    }
+    stats.clientClasses = static_cast<std::int32_t>(cachedClassMetadata.size());
+    stats.netvarHealth = cachedNetvarHealth;
+    stats.netvarArmor = cachedNetvarArmor;
+    const auto& classMetadata = cachedClassMetadata;
 
     for (std::size_t index = 0; index < entryCount; ++index) {
         if (!slotRead[index]) continue;
