@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#include <commctrl.h>
+#include <fstream>
+#include <iterator>
 
 namespace {
 constexpr int ID_EXIT = 1004;
@@ -21,6 +24,8 @@ constexpr int ID_HOTKEY = 1005;
 constexpr int ID_TIMER = 1006;
 constexpr int ID_FRIENDLY = 1008;
 constexpr int ID_BOX_STYLE = 1009;
+constexpr int ID_DISTANCE_SLIDER = 1010;
+constexpr int ID_DISTANCE_VALUE = 1011;
 constexpr int HOTKEY_ID = 2001;
 
 HWND g_mainWindow = nullptr;
@@ -31,6 +36,8 @@ HWND g_scanStatus = nullptr;
 HWND g_hotkeyCombo = nullptr;
 HWND g_friendlyCheck = nullptr;
 HWND g_boxStyleCombo = nullptr;
+HWND g_distanceSlider = nullptr;
+HWND g_distanceValue = nullptr;
 HWND g_overlayWindow = nullptr;
 HINSTANCE g_instance = nullptr;
 Config g_config;
@@ -41,6 +48,8 @@ bool g_overlayVisible = true;
 bool g_gameWasForeground = false;
 UINT g_hotkey = VK_F8;
 std::atomic_bool g_workerStop{true};
+std::atomic_bool g_workerPaused{false};
+std::atomic<float> g_maxDistance{5000.0f};
 std::atomic_bool g_showFriendlyNpc{false};
 std::atomic_int g_boxStyleSelection{1};
 std::atomic_int g_overlayWidth{0};
@@ -52,6 +61,7 @@ ScanStats g_latestScanStats;
 std::wstring g_lastScanStatus;
 std::chrono::steady_clock::time_point g_nextAttachTry{};
 std::chrono::steady_clock::time_point g_nextWindowRefresh{};
+std::wstring g_configPath;
 
 std::wstring ExecutableDirectory() {
     std::wstring path(32768, L'\0');
@@ -75,7 +85,7 @@ void SetOverlayStatus() {
 }
 
 void SetScanStatus(const ScanStats& stats) {
-    wchar_t text[256]{};
+    wchar_t text[768]{};
     if (!stats.matrixValid) {
         wcscpy_s(text, L"Waiting for an active in-game camera");
     } else if (!stats.indexRead) {
@@ -83,11 +93,15 @@ void SetScanStatus(const ScanStats& stats) {
     } else if (!stats.entityListRead) {
         swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
     } else {
-        swprintf_s(text, L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP %d | ARM %d",
+        swprintf_s(text,
+            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | HP off 0x%llX | value %d | hasHealth %d",
             stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.classMatches,
             stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.hostileMatches,
             stats.friendlyMatches, stats.validEntities, stats.projectedEntities,
-            stats.clientClasses, stats.netvarHealth, stats.netvarArmor);
+            stats.clientClasses, stats.netvarHealth, stats.netvarArmor,
+            stats.matrixTicksPerSecond, stats.markerTicksPerSecond, stats.matrixAgeMs,
+            stats.drawAgeMs, static_cast<unsigned long long>(stats.healthOffset),
+            stats.healthSample, stats.healthHasValue ? 1 : 0);
     }
 
     const std::wstring value(text);
@@ -97,33 +111,96 @@ void SetScanStatus(const ScanStats& stats) {
     }
 }
 
+void UpdateDistanceValue() {
+    const int distance = static_cast<int>(std::lround(g_maxDistance.load()));
+    const std::wstring value = distance == 0 ? L"∞" : std::to_wstring(distance) + L" units";
+    if (g_distanceValue) SetWindowTextW(g_distanceValue, value.c_str());
+}
+
+void SaveMaxDistance() {
+    if (g_configPath.empty()) return;
+    std::ifstream input(g_configPath, std::ios::binary);
+    if (!input) return;
+    std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::string key = "\"max_distance\"";
+    const auto keyPosition = json.find(key);
+    if (keyPosition == std::string::npos) return;
+    const auto colon = json.find(':', keyPosition + key.size());
+    if (colon == std::string::npos) return;
+    std::size_t begin = colon + 1;
+    while (begin < json.size() && std::isspace(static_cast<unsigned char>(json[begin]))) ++begin;
+    std::size_t end = begin;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+        !std::isspace(static_cast<unsigned char>(json[end]))) ++end;
+    if (begin == end) return;
+    const std::string updated = std::to_string(static_cast<int>(std::lround(g_maxDistance.load())));
+    json.replace(begin, end - begin, updated);
+    const std::wstring temporaryPath = g_configPath + L".tmp";
+    {
+        std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+        if (!output) return;
+        output.write(json.data(), static_cast<std::streamsize>(json.size()));
+        if (!output.good()) return;
+    }
+    MoveFileExW(temporaryPath.c_str(), g_configPath.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+void UpdateDistanceFromControl(bool save) {
+    if (!g_distanceSlider) return;
+    const int position = static_cast<int>(SendMessageW(g_distanceSlider, TBM_GETPOS, 0, 0));
+    const float distance = static_cast<float>(std::clamp(position, 0, 200) * 100);
+    g_maxDistance.store(distance);
+    g_config.maxDistance = distance;
+    UpdateDistanceValue();
+    if (save) SaveMaxDistance();
+}
+
 void OverlayWorker() {
     using clock = std::chrono::steady_clock;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     auto nextEntityScan = clock::now();
     auto nextFrame = clock::now();
-    auto lastGoodMatrixTime = clock::time_point{};
-    bool hasGoodMatrix = false;
-    float lastGoodMatrix[16]{};
+    auto metricsWindowStart = clock::now();
+    std::uint64_t matrixTicks = 0;
+    std::uint64_t markerTicks = 0;
+    bool wasPaused = false;
     std::vector<CachedNpc> cachedEntities;
     ScanStats scanStats{};
 
     while (!g_workerStop.load()) {
-        const auto now = clock::now();
-        float matrix[16]{};
-        bool matrixValid = ReadWorldToScreenMatrix(g_process, g_config, matrix);
-
-        if (matrixValid) {
-            std::copy(std::begin(matrix), std::end(matrix), std::begin(lastGoodMatrix));
-            lastGoodMatrixTime = now;
-            hasGoodMatrix = true;
-        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(45)) {
-            std::copy(std::begin(lastGoodMatrix), std::end(lastGoodMatrix), std::begin(matrix));
-            matrixValid = true;
+        if (g_workerPaused.load()) {
+            if (!wasPaused) {
+                std::lock_guard<std::mutex> lock(g_markersMutex);
+                g_latestMarkers.clear();
+                g_latestScanStats.matrixValid = false;
+                g_latestScanStats.projectedEntities = 0;
+                wasPaused = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            nextFrame = clock::now() + std::chrono::milliseconds(4);
+            continue;
         }
 
-        if (now >= nextEntityScan) {
+        if (wasPaused) {
+            cachedEntities.clear();
+            scanStats = {};
+            nextEntityScan = clock::time_point{};
+            metricsWindowStart = clock::now();
+            matrixTicks = 0;
+            markerTicks = 0;
+            wasPaused = false;
+        }
+
+        const auto tickStart = clock::now();
+        float matrix[16]{};
+        const bool matrixValid = ReadWorldToScreenMatrix(g_process, g_config, matrix);
+        const auto matrixReadTime = clock::now();
+        if (matrixValid) ++matrixTicks;
+
+        if (tickStart >= nextEntityScan) {
             cachedEntities = ScanNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), scanStats);
-            nextEntityScan = now + std::chrono::milliseconds(500);
+            nextEntityScan = tickStart + std::chrono::milliseconds(500);
         }
 
         if (matrixValid) {
@@ -132,9 +209,14 @@ void OverlayWorker() {
 
             if (width > 0 && height > 0) {
                 const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, cachedEntities, scanStats);
-                auto markers = ProjectNpcMarkers(snapshots, matrix, width, height);
+                const auto projectionStart = clock::now();
+                auto markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
+                const auto projectionEnd = clock::now();
+                ++markerTicks;
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
+                scanStats.matrixAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - matrixReadTime).count();
+                scanStats.drawAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - projectionStart).count();
 
                 std::lock_guard<std::mutex> lock(g_markersMutex);
                 g_latestMarkers = std::move(markers);
@@ -147,18 +229,42 @@ void OverlayWorker() {
                 scanStats.validEntities = 0;
                 g_latestScanStats = scanStats;
             }
-        } else if (!hasGoodMatrix || now - lastGoodMatrixTime > std::chrono::milliseconds(120)) {
+        } else {
             std::lock_guard<std::mutex> lock(g_markersMutex);
             g_latestMarkers.clear();
             scanStats.matrixValid = false;
             scanStats.projectedEntities = 0;
             scanStats.validEntities = 0;
+            scanStats.matrixAgeMs = 0.0;
             g_latestScanStats = scanStats;
         }
 
-        nextFrame += std::chrono::milliseconds(8);
+        const auto metricsNow = clock::now();
+        const double metricsSeconds = std::chrono::duration<double>(metricsNow - metricsWindowStart).count();
+        if (metricsSeconds >= 1.0) {
+            scanStats.matrixTicksPerSecond = static_cast<double>(matrixTicks) / metricsSeconds;
+            scanStats.markerTicksPerSecond = static_cast<double>(markerTicks) / metricsSeconds;
+            matrixTicks = 0;
+            markerTicks = 0;
+            metricsWindowStart = metricsNow;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_markersMutex);
+            g_latestScanStats.matrixTicksPerSecond = scanStats.matrixTicksPerSecond;
+            g_latestScanStats.markerTicksPerSecond = scanStats.markerTicksPerSecond;
+            g_latestScanStats.matrixAgeMs = scanStats.matrixAgeMs;
+            g_latestScanStats.drawAgeMs = scanStats.drawAgeMs;
+            g_latestScanStats.healthOffset = scanStats.healthOffset;
+            g_latestScanStats.healthSample = scanStats.healthSample;
+            g_latestScanStats.healthReadCount = scanStats.healthReadCount;
+            g_latestScanStats.healthSampleSet = scanStats.healthSampleSet;
+            g_latestScanStats.healthHasValue = scanStats.healthHasValue;
+        }
+
         const auto afterWork = clock::now();
-        if (nextFrame <= afterWork) nextFrame = afterWork + std::chrono::milliseconds(2);
+        nextFrame += std::chrono::milliseconds(4);
+        if (nextFrame <= afterWork) nextFrame = afterWork + std::chrono::milliseconds(1);
         std::this_thread::sleep_until(nextFrame);
     }
 }
@@ -175,6 +281,7 @@ void StartWorker() {
     g_overlayRunning = true;
     g_overlayVisible = true;
     g_workerStop.store(false);
+    g_workerPaused.store(false);
     g_worker = std::thread(OverlayWorker);
     SetOverlayStatus();
 }
@@ -251,10 +358,26 @@ void RegisterSelectedHotkey() {
     SetOverlayStatus();
 }
 
-bool IsGameForeground() {
-    return g_process.gameWindow &&
-        IsWindow(g_process.gameWindow) &&
-        !IsIconic(g_process.gameWindow);
+enum class PauseState {
+    Active,
+    GameMinimized,
+    OtherApplication
+};
+
+PauseState GetPauseState() {
+    if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) return PauseState::OtherApplication;
+    if (IsIconic(g_process.gameWindow)) return PauseState::GameMinimized;
+
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return PauseState::OtherApplication;
+
+    DWORD foregroundProcessId = 0;
+    GetWindowThreadProcessId(foreground, &foregroundProcessId);
+    if (foregroundProcessId == g_process.processId) return PauseState::Active;
+
+    const HWND foregroundRoot = GetAncestor(foreground, GA_ROOT);
+    if (foregroundRoot == g_mainWindow || foreground == g_mainWindow) return PauseState::Active;
+    return PauseState::OtherApplication;
 }
 
 void UpdateOverlay() {
@@ -275,16 +398,21 @@ void UpdateOverlay() {
         g_process.gameWindow = FindSynergyWindow(g_process.processId);
     }
 
-    const bool gameForeground = IsGameForeground();
+    const PauseState pauseState = GetPauseState();
+    const bool gameForeground = pauseState == PauseState::Active;
+    g_workerPaused.store(!gameForeground);
+
     if (!gameForeground) {
         g_overlayWidth.store(0);
         g_overlayHeight.store(0);
         if (g_overlayWindow && IsWindowVisible(g_overlayWindow)) ShowWindow(g_overlayWindow, SW_HIDE);
 
-        if (g_gameWasForeground) {
-            SetWindowTextW(g_offsetStatus, L"Overlay paused while the game window is minimized or unavailable");
-            g_gameWasForeground = false;
+        if (pauseState == PauseState::GameMinimized) {
+            SetWindowTextW(g_offsetStatus, L"Paused: game minimized");
+        } else {
+            SetWindowTextW(g_offsetStatus, L"Paused: other app active");
         }
+        g_gameWasForeground = false;
 
         ScanStats stats;
         {
@@ -296,15 +424,8 @@ void UpdateOverlay() {
     }
 
     if (!g_gameWasForeground) {
-        SetWindowTextW(g_offsetStatus, L"Game window active | overlay will appear when NPCs are available");
+        SetWindowTextW(g_offsetStatus, L"Overlay active");
         g_gameWasForeground = true;
-    }
-
-    if (!g_process.gameWindow || IsIconic(g_process.gameWindow)) {
-        g_overlayWidth.store(0);
-        g_overlayHeight.store(0);
-        if (g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
-        return;
     }
 
     RECT client{};
@@ -351,40 +472,51 @@ void UpdateOverlay() {
 
 void CreateControls(HWND window) {
     CreateWindowExW(0, L"STATIC", L"Synergy NPC Overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
-    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 520, 24, window, nullptr, g_instance, nullptr);
-    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 520, 24, window, nullptr, g_instance, nullptr);
-    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy | 3D | friendly OFF | F8", WS_CHILD | WS_VISIBLE, 24, 110, 520, 24, window, nullptr, g_instance, nullptr);
-    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 530, 38, window, nullptr, g_instance, nullptr);
+    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 600, 24, window, nullptr, g_instance, nullptr);
+    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 600, 24, window, nullptr, g_instance, nullptr);
+    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy | 3D | friendly OFF | F8", WS_CHILD | WS_VISIBLE, 24, 110, 600, 24, window, nullptr, g_instance, nullptr);
+    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 620, 72, window, nullptr, g_instance, nullptr);
 
-    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 196, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 222, 110, 24, window, nullptr, g_instance, nullptr);
     g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 191, 120, 130, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
+        140, 217, 120, 130, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
     SendMessageW(g_hotkeyCombo, CB_SETCURSEL, 0, 0);
 
     g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show friendly / neutral NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        24, 238, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
+        24, 260, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
     SendMessageW(g_friendlyCheck, BM_SETCHECK, BST_UNCHECKED, 0);
 
-    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 280, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Max distance:", WS_CHILD | WS_VISIBLE, 24, 304, 110, 24, window, nullptr, g_instance, nullptr);
+    g_distanceSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
+        140, 294, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_SLIDER)), g_instance, nullptr);
+    SendMessageW(g_distanceSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 200));
+    SendMessageW(g_distanceSlider, TBM_SETTICFREQ, 10, 0);
+    SendMessageW(g_distanceSlider, TBM_SETPOS, TRUE,
+        static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(g_maxDistance.load() / 100.0f)), 0, 200)));
+    g_distanceValue = CreateWindowExW(0, L"STATIC", L"5000 units", WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        510, 300, 110, 24, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_VALUE)), g_instance, nullptr);
+    UpdateDistanceValue();
+
+    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 354, 110, 24, window, nullptr, g_instance, nullptr);
     g_boxStyleCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 275, 160, 120, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
+        140, 349, 160, 120, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2D box"));
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3D box"));
     SendMessageW(g_boxStyleCombo, CB_SETCURSEL, 1, 0);
 
     CreateWindowExW(0, L"STATIC", L"Green: enemies. Blue: friendly. F8 / Insert: show or hide.", WS_CHILD | WS_VISIBLE,
-        24, 320, 440, 24, window, nullptr, g_instance, nullptr);
+        24, 395, 460, 24, window, nullptr, g_instance, nullptr);
     CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        445, 314, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
+        535, 424, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
 }
 
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_CREATE) {
         CreateControls(window);
         RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F8);
-        SetTimer(window, ID_TIMER, 16, nullptr);
+        SetTimer(window, ID_TIMER, 8, nullptr);
         return 0;
     }
 
@@ -400,6 +532,12 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
             g_boxStyleSelection.store(static_cast<int>(SendMessageW(g_boxStyleCombo, CB_GETCURSEL, 0, 0)));
             SetOverlayStatus();
         }
+        return 0;
+    }
+
+    if (message == WM_HSCROLL && reinterpret_cast<HWND>(lParam) == g_distanceSlider) {
+        const int code = LOWORD(wParam);
+        UpdateDistanceFromControl(code == TB_ENDTRACK || code == TB_THUMBPOSITION);
         return 0;
     }
 
@@ -434,8 +572,13 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
-    const auto configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
-    g_offsetsReady = LoadConfig(configPath, g_config) && OffsetsConfigured(g_config);
+    g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
+    g_offsetsReady = LoadConfig(g_configPath, g_config) && OffsetsConfigured(g_config);
+    g_maxDistance.store(std::clamp(g_config.maxDistance, 0.0f, 20000.0f));
+    INITCOMMONCONTROLSEX controls{};
+    controls.dwSize = sizeof(controls);
+    controls.dwICC = ICC_BAR_CLASSES;
+    InitCommonControlsEx(&controls);
 
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
@@ -448,7 +591,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 580, 405, nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 660, 510, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
 
     if (!g_offsetsReady) {
