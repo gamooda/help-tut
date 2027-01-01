@@ -278,6 +278,14 @@ void LeaveHook() {
     g_activeHooks.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
+HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9*);
+HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+HRESULT STDMETHODCALLTYPE HookResetEx(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
+
 bool PatchSlot(void** slot, void* replacement, void** original, std::vector<ImportPatch>& collection) {
     if (!slot || !replacement) return false;
     std::lock_guard<std::mutex> lock(g_patchMutex);
@@ -513,6 +521,49 @@ bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
     return found;
 }
 
+bool ProbeExistingDevice(IDirect3D9* d3d, HWND window, bool isEx) {
+    if (!d3d) return false;
+    D3DPRESENT_PARAMETERS parameters{};
+    parameters.Windowed = TRUE;
+    parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    parameters.hDeviceWindow = window;
+    parameters.BackBufferFormat = D3DFMT_UNKNOWN;
+    parameters.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    IDirect3DDevice9* device = nullptr;
+    HRESULT created = D3DERR_NOTAVAILABLE;
+    if (isEx && g_originalCreateDeviceEx) {
+        IDirect3DDevice9Ex* deviceEx = nullptr;
+        created = g_originalCreateDeviceEx(static_cast<IDirect3D9Ex*>(d3d),
+            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
+            &parameters, nullptr, &deviceEx);
+        if (SUCCEEDED(created) && deviceEx) {
+            device = deviceEx;
+            PatchDevice(device, true);
+            device->Release();
+            return true;
+        }
+    }
+
+    if (g_originalCreateDevice) {
+        created = g_originalCreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+            window, D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
+            &parameters, &device);
+    }
+    if (FAILED(created) && g_originalCreateDevice) {
+        created = g_originalCreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_REF,
+            window, D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
+            &parameters, &device);
+    }
+    if (SUCCEEDED(created) && device) {
+        PatchDevice(device, isEx);
+        device->Release();
+        return true;
+    }
+    return false;
+}
+
 bool InstallFactoryHooks() {
     g_d3d9Module = GetModuleHandleW(L"d3d9.dll");
     if (!g_d3d9Module) g_d3d9Module = LoadLibraryW(L"d3d9.dll");
@@ -546,14 +597,37 @@ bool InstallFactoryHooks() {
         }
     }
 
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = DefWindowProcW;
+    windowClass.hInstance = g_module;
+    windowClass.lpszClassName = L"SynergyInternalProbeWindow";
+    RegisterClassExW(&windowClass);
+    HWND probeWindow = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP,
+        0, 0, 16, 16, nullptr, nullptr, g_module, nullptr);
+
+    if (create9) {
+        IDirect3D9* d3d = create9(D3D_SDK_VERSION);
+        if (d3d) {
+            PatchFactory(d3d, false);
+            if (probeWindow && ProbeExistingDevice(d3d, probeWindow, false)) patched = true;
+            d3d->Release();
+            patched = true;
+        }
+    }
+
     if (create9Ex) {
         IDirect3D9Ex* d3dEx = nullptr;
         if (SUCCEEDED(create9Ex(D3D_SDK_VERSION, &d3dEx)) && d3dEx) {
             PatchFactory(d3dEx, true);
+            if (probeWindow && ProbeExistingDevice(d3dEx, probeWindow, true)) patched = true;
             d3dEx->Release();
             patched = true;
         }
     }
+
+    if (probeWindow) DestroyWindow(probeWindow);
+    UnregisterClassW(windowClass.lpszClassName, g_module);
 
     if (patched) {
         g_hookInstalled.store(true, std::memory_order_release);
