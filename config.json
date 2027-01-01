@@ -22,10 +22,19 @@
   "view_record_stride": "0x18C",
   "view_matrix_array_adjustment": -68,
   "hostile_npc_vtable_rvas": [
+    "0x725954",
     "0x772694",
     "0x7780D4",
     "0x778FB4",
-    "0x7A0BD4"
+    "0x7A0BD4",
+    "0x77B464",
+    "0x779624",
+    "0x778974"
+  ],
+  "friendly_npc_vtable_rvas": [
+    "0x770914",
+    "0x772D54",
+    "0x7A3BD4"
   ],
   "weapon_vtable_rvas": [
     "0x78A5D4",
