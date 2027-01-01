@@ -81,6 +81,7 @@ struct ScanStats {
     double markerTicksPerSecond = 0.0;
     double matrixAgeMs = 0.0;
     double drawAgeMs = 0.0;
+    double frameTimeMs = 0.0;
     bool healthSampleSet = false;
     bool healthHasValue = false;
     bool indexRead = false;
