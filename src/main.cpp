@@ -153,7 +153,7 @@ void OverlayWorker() {
             std::copy(std::begin(matrix), std::end(matrix), std::begin(lastGoodMatrix));
             lastGoodMatrixTime = now;
             hasGoodMatrix = true;
-        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(120)) {
+        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(45)) {
             std::copy(std::begin(lastGoodMatrix), std::end(lastGoodMatrix), std::begin(matrix));
             matrixValid = true;
         }
