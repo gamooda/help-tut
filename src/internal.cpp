@@ -658,48 +658,60 @@ bool RestorePatches(std::vector<ImportPatch>& patches) {
     return success;
 }
 
-void RemoveHooks() {
-    const bool vtablesRestored = RestorePatches(g_vtablePatches);
+bool RemoveHooks() {
     const bool importsRestored = RestorePatches(g_importPatches);
+    const bool vtablesRestored = RestorePatches(g_vtablePatches);
     g_hookInstalled.store(false, std::memory_order_release);
-    if (!vtablesRestored || !importsRestored) g_lastError.store(90, std::memory_order_release);
+    if (!vtablesRestored || !importsRestored) {
+        g_lastError.store(90, std::memory_order_release);
+        return false;
+    }
     if (g_d3d9Module) {
         FreeLibrary(g_d3d9Module);
         g_d3d9Module = nullptr;
     }
+    return true;
 }
 
 
 void InternalWorker() {
     Config config;
     g_configPath = (std::filesystem::path(ModuleDirectory()) / L"config.json").wstring();
-    LoadConfig(g_configPath, config);
-    g_visible.store(config.internalVisible, std::memory_order_release);
+    if (!LoadConfig(g_configPath, config) || !OffsetsConfigured(config)) {
+        g_lastError.store(10, std::memory_order_release);
+        return;
+    }
+
+    g_sharedSettingsMapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kInternalSettingsMappingName);
+    if (g_sharedSettingsMapping) {
+        g_sharedSettings = static_cast<InternalSharedSettings*>(
+            MapViewOfFile(g_sharedSettingsMapping, FILE_MAP_READ, 0, 0, sizeof(InternalSharedSettings)));
+    }
 
     auto nextAttach = std::chrono::steady_clock::time_point{};
-    auto nextScan = std::chrono::steady_clock::now();
-    auto nextConfig = std::chrono::steady_clock::now();
-    std::vector<CachedNpc> cached;
-    ScanStats stats{};
+    auto nextScan = std::chrono::steady_clock::time_point{};
+    auto cached = std::make_shared<const std::vector<CachedNpc>>();
+    g_cachedEntities.store(cached, std::memory_order_release);
+    ScanStats scanStats{};
 
     while (!g_stop.load(std::memory_order_acquire)) {
         const auto now = std::chrono::steady_clock::now();
 
-        if (now >= nextConfig) {
-            Config updated = config;
-            if (LoadConfig(g_configPath, updated)) {
-                config = std::move(updated);
-                g_visible.store(config.internalVisible, std::memory_order_release);
-            }
-            nextConfig = now + std::chrono::milliseconds(150);
+        if (g_sharedSettings) {
+            config.maxDistance = static_cast<float>(InterlockedCompareExchange(&g_sharedSettings->maxDistance, 0, 0));
+            config.showFriendlyNpc = InterlockedCompareExchange(&g_sharedSettings->showFriendly, 0, 0) != 0;
+            config.boxStyle = InterlockedCompareExchange(&g_sharedSettings->boxStyle, 0, 0);
+            config.internalVisible = InterlockedCompareExchange(&g_sharedSettings->internalVisible, 0, 0) != 0;
         }
+        g_visible.store(config.internalVisible, std::memory_order_release);
 
         if (!g_process.handle) {
             if (now >= nextAttach) {
-                if (AttachProcess(g_process, config) && g_process.layoutValidated) {
-                    nextScan = now;
+                if (AttachCurrentProcess(g_process, config)) {
+                    nextScan = std::chrono::steady_clock::time_point{};
+                    g_lastError.store(0, std::memory_order_release);
                 } else {
-                    CloseProcess(g_process);
+                    g_lastError.store(11, std::memory_order_release);
                 }
                 nextAttach = now + std::chrono::milliseconds(1000);
             }
@@ -707,11 +719,45 @@ void InternalWorker() {
             continue;
         }
 
-        float matrix[16]{};
-        const bool matrixValid = ReadWorldToScreenMatrix(g_process, config, matrix);
         if (now >= nextScan) {
-            cached = ScanNpcEntities(g_process, config, config.showFriendlyNpc, stats);
+            ScanStats freshStats{};
+            const auto scanStart = std::chrono::steady_clock::now();
+            auto freshCache = ScanNpcEntities(g_process, config, config.showFriendlyNpc, freshStats);
+            const auto scanEnd = std::chrono::steady_clock::now();
+            if (freshStats.scanComplete) {
+                g_cachedEntities.store(
+                    std::make_shared<const std::vector<CachedNpc>>(std::move(freshCache)),
+                    std::memory_order_release);
+                scanStats = freshStats;
+                g_scanComplete.store(true, std::memory_order_release);
+            } else {
+                g_lastError.store(20, std::memory_order_release);
+            }
             nextScan = now + std::chrono::milliseconds(500);
+            if (std::chrono::duration<double, std::milli>(scanEnd - scanStart).count() > 2.0) {
+                wchar_t message[128]{};
+                swprintf_s(message, L"SynergyInternal spike: full_scan %.2f ms\n",
+                    std::chrono::duration<double, std::milli>(scanEnd - scanStart).count());
+                OutputDebugStringW(message);
+            }
+        }
+
+        float matrix[16]{};
+        MatrixDiagnostics matrixDiagnostics{};
+        const auto matrixStart = std::chrono::steady_clock::now();
+        const bool matrixValid = ReadWorldToScreenMatrix(g_process, config, matrix, &matrixDiagnostics);
+        const auto matrixEnd = std::chrono::steady_clock::now();
+        g_matrixAddress.store(static_cast<std::uint32_t>(matrixDiagnostics.matrixAddress), std::memory_order_release);
+        g_matrixRva.store(matrixDiagnostics.matrixAddress >= g_process.engineBase ?
+            static_cast<std::uint32_t>(matrixDiagnostics.matrixAddress - g_process.engineBase) : 0,
+            std::memory_order_release);
+        g_matrixFailureStage.store(static_cast<std::uint32_t>(matrixDiagnostics.failureStage), std::memory_order_release);
+        g_matrixValid.store(matrixValid, std::memory_order_release);
+
+        if (!matrixValid) {
+            g_lastError.store(100 + static_cast<std::uint32_t>(matrixDiagnostics.failureStage), std::memory_order_release);
+        } else if (g_lastError.load(std::memory_order_acquire) >= 100) {
+            g_lastError.store(0, std::memory_order_release);
         }
 
         auto frame = std::make_shared<InternalFrame>();
@@ -719,36 +765,61 @@ void InternalWorker() {
         if (matrixValid && g_process.gameWindow && IsWindow(g_process.gameWindow)) {
             RECT client{};
             if (GetClientRect(g_process.gameWindow, &client)) {
-                const auto snapshots = ReadCachedNpcSnapshots(g_process, config, cached, stats);
-                frame->markers = ProjectNpcMarkers(snapshots, matrix,
-                    client.right - client.left, client.bottom - client.top, config.maxDistance);
+                const auto activeCache = g_cachedEntities.load(std::memory_order_acquire);
+                if (activeCache && !activeCache->empty()) {
+                    ScanStats liveStats = scanStats;
+                    const auto snapshots = ReadCachedNpcSnapshots(g_process, config, *activeCache, liveStats);
+                    g_entityCount.store(static_cast<std::uint32_t>(liveStats.validEntities), std::memory_order_release);
+                    frame->markers = ProjectNpcMarkers(snapshots, matrix,
+                        client.right - client.left, client.bottom - client.top, config.maxDistance);
+                } else {
+                    g_entityCount.store(0, std::memory_order_release);
+                }
+            } else {
+                g_lastError.store(30, std::memory_order_release);
             }
+        } else if (matrixValid && !g_process.gameWindow) {
+            g_lastError.store(31, std::memory_order_release);
         }
+
         g_frame.store(std::move(frame), std::memory_order_release);
+        if (std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count() > 2.0) {
+            wchar_t message[128]{};
+            swprintf_s(message, L"SynergyInternal spike: matrix_read %.2f ms\n",
+                std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count());
+            OutputDebugStringW(message);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
     CloseProcess(g_process);
+    if (g_sharedSettings) {
+        UnmapViewOfFile(g_sharedSettings);
+        g_sharedSettings = nullptr;
+    }
+    if (g_sharedSettingsMapping) {
+        CloseHandle(g_sharedSettingsMapping);
+        g_sharedSettingsMapping = nullptr;
+    }
 }
 
 DWORD WINAPI InitializeThread(LPVOID) {
-    if (InstallEndSceneHook()) {
+    const bool hooksInstalled = InstallFactoryHooks();
+    g_ready.store(hooksInstalled, std::memory_order_release);
+    if (hooksInstalled) {
         g_worker = std::thread(InternalWorker);
-        g_ready.store(true, std::memory_order_release);
     }
     return 0;
 }
 
 bool StopInternal() {
     g_stop.store(true, std::memory_order_release);
-    const bool hookRemoved = RemoveEndSceneHook();
     if (g_worker.joinable()) g_worker.join();
+    const bool hooksRemoved = RemoveHooks();
     while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
-    if (!hookRemoved) return false;
-    g_originalEndScene = nullptr;
-    return true;
+    return hooksRemoved;
 }
 }
 
@@ -757,7 +828,34 @@ extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalStop(LPVOID) {
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalReady(LPVOID) {
-    return g_ready.load(std::memory_order_acquire) ? 1 : 0;
+    return g_ready.load(std::memory_order_acquire) && g_hookInstalled.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalGetDiagnostics(LPVOID output) {
+    if (!output) return 0;
+    InternalDiagnostics diagnostics{};
+    diagnostics.presentCalls = static_cast<std::uint32_t>(g_presentCalls.load(std::memory_order_acquire));
+    diagnostics.endSceneCalls = static_cast<std::uint32_t>(g_endSceneCalls.load(std::memory_order_acquire));
+    diagnostics.deviceCreated = static_cast<std::uint32_t>(g_deviceCreated.load(std::memory_order_acquire));
+    diagnostics.d3d9exDetected = static_cast<std::uint32_t>(g_d3d9ExDetected.load(std::memory_order_acquire));
+    diagnostics.resetCalls = static_cast<std::uint32_t>(g_resetCalls.load(std::memory_order_acquire));
+    diagnostics.hookInstalled = g_hookInstalled.load(std::memory_order_acquire) ? 1 : 0;
+    diagnostics.matrixValid = g_matrixValid.load(std::memory_order_acquire) ? 1 : 0;
+    diagnostics.entityCount = static_cast<std::uint32_t>(g_entityCount.load(std::memory_order_acquire));
+    diagnostics.matrixFailureStage = static_cast<std::uint32_t>(g_matrixFailureStage.load(std::memory_order_acquire));
+    diagnostics.lastError = static_cast<std::uint32_t>(g_lastError.load(std::memory_order_acquire));
+    diagnostics.clientBase = static_cast<std::uint32_t>(g_process.clientBase);
+    diagnostics.engineBase = static_cast<std::uint32_t>(g_process.engineBase);
+    diagnostics.matrixAddress = static_cast<std::uint32_t>(g_matrixAddress.load(std::memory_order_acquire));
+    diagnostics.matrixRva = static_cast<std::uint32_t>(g_matrixRva.load(std::memory_order_acquire));
+    diagnostics.scanComplete = g_scanComplete.load(std::memory_order_acquire) ? 1 : 0;
+    diagnostics.deviceLost = g_deviceLost.load(std::memory_order_acquire) ? 1 : 0;
+    __try {
+        *static_cast<InternalDiagnostics*>(output) = diagnostics;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 1;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
