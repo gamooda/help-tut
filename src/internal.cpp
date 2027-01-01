@@ -321,8 +321,8 @@ bool PatchVtable(void* object, std::size_t index, void* replacement, void** orig
     return PatchSlot(&table[index], replacement, original, g_vtablePatches);
 }
 
-void PatchDevice(IDirect3DDevice9* device, bool isEx) {
-    if (!device) return;
+bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
+    if (!device) return false;
     const bool presentHooked = PatchVtable(device, 17, reinterpret_cast<void*>(&HookPresent),
         reinterpret_cast<void**>(&g_originalPresent));
     const bool endSceneHooked = PatchVtable(device, 42, reinterpret_cast<void*>(&HookEndScene),
@@ -335,17 +335,21 @@ void PatchDevice(IDirect3DDevice9* device, bool isEx) {
         PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
             reinterpret_cast<void**>(&g_originalResetEx));
     }
-    if (presentHooked || endSceneHooked) g_hookInstalled.store(true, std::memory_order_release);
+    const bool installed = presentHooked || endSceneHooked;
+    if (installed) g_hookInstalled.store(true, std::memory_order_release);
+    return installed;
 }
 
-void PatchFactory(IDirect3D9* d3d, bool isEx) {
-    if (!d3d) return;
-    PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
+bool PatchFactory(IDirect3D9* d3d, bool isEx) {
+    if (!d3d) return false;
+    const bool deviceHook = PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
         reinterpret_cast<void**>(&g_originalCreateDevice));
+    bool deviceExHook = false;
     if (isEx) {
-        PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
+        deviceExHook = PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
             reinterpret_cast<void**>(&g_originalCreateDeviceEx));
     }
+    return deviceHook || deviceExHook;
 }
 
 IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
@@ -547,9 +551,9 @@ bool ProbeExistingDevice(IDirect3D9* d3d, HWND window, bool isEx) {
             &parameters, nullptr, &deviceEx);
         if (SUCCEEDED(created) && deviceEx) {
             device = deviceEx;
-            PatchDevice(device, true);
+            const bool hooked = PatchDevice(device, true);
             device->Release();
-            return true;
+            return hooked;
         }
     }
 
@@ -564,9 +568,9 @@ bool ProbeExistingDevice(IDirect3D9* d3d, HWND window, bool isEx) {
             &parameters, &device);
     }
     if (SUCCEEDED(created) && device) {
-        PatchDevice(device, isEx);
+        const bool hooked = PatchDevice(device, isEx);
         device->Release();
-        return true;
+        return hooked;
     }
     return false;
 }
