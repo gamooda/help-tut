@@ -136,6 +136,7 @@ jobs:
               $exportOffset = Resolve-Rva $exportRva $sections $headersSize
               $stream.Position = $exportOffset + 24
               $nameCount = $reader.ReadUInt32()
+              $null = $reader.ReadUInt32()
               $namesRva = $reader.ReadUInt32()
               $namesOffset = Resolve-Rva $namesRva $sections $headersSize
               $names = [System.Collections.Generic.List[string]]::new()
