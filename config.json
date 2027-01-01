@@ -66,5 +66,6 @@
   "show_friendly": false,
   "box_style": 1,
   "hotkey": 119,
-  "internal_visible": true
+  "internal_visible": true,
+  "render_mode": 0
 }
