@@ -37,8 +37,21 @@ jobs:
           if (-not (Test-Path "build/Release/SynergyInternal.dll")) { throw "Missing SynergyInternal.dll" }
           if ((Get-Item "build/Release/SynergyOverlay.exe").Length -lt 4096) { throw "SynergyOverlay.exe is unexpectedly small" }
           if ((Get-Item "build/Release/SynergyInternal.dll").Length -lt 4096) { throw "SynergyInternal.dll is unexpectedly small" }
-          $cache = Get-Content "build/CMakeCache.txt" -Raw
-          if ($cache -notmatch "CMAKE_SIZEOF_VOID_P:INTERNAL=4") { throw "CMake did not configure a 32-bit build" }
+          function Get-PeMachine([string]$path) {
+            $stream = [System.IO.File]::OpenRead($path)
+            $reader = [System.IO.BinaryReader]::new($stream)
+            try {
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) { throw "Invalid PE header: $path" }
+              $stream.Position = $peOffset + 4
+              return $reader.ReadUInt16()
+            } finally {
+              $reader.Dispose()
+            }
+          }
+          if ((Get-PeMachine "build/Release/SynergyOverlay.exe") -ne 0x14C) { throw "SynergyOverlay.exe is not x86." }
+          if ((Get-PeMachine "build/Release/SynergyInternal.dll") -ne 0x14C) { throw "SynergyInternal.dll is not x86." }
 
       - name: Smoke test menu and mode switch without Synergy
         shell: pwsh
