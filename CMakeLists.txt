@@ -33,6 +33,7 @@ set_property(TARGET SynergyOverlay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$
 
 add_library(SynergyInternal SHARED
     src/internal.cpp
+    src/internal_exports.def
 )
 
 target_compile_definitions(SynergyInternal PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
