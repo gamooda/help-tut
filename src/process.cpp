@@ -248,28 +248,17 @@ bool ResolveMatrixAddress(const ProcessState& state, const Config& config, std::
 }
 
 bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]) {
-    float first[16]{};
-    float second[16]{};
-    SIZE_T firstBytes = 0;
-    SIZE_T secondBytes = 0;
+    SIZE_T bytesRead = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), matrix, sizeof(float) * 16, &bytesRead) ||
+        bytesRead != sizeof(float) * 16) return false;
 
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), first, sizeof(first), &firstBytes) ||
-        firstBytes != sizeof(first)) return false;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), second, sizeof(second), &secondBytes) ||
-        secondBytes != sizeof(second)) return false;
-
-    float maxDelta = 0.0f;
     float xMagnitude = 0.0f;
     float yMagnitude = 0.0f;
     float wMagnitude = 0.0f;
 
     for (int index = 0; index < 16; ++index) {
-        if (!std::isfinite(first[index]) || !std::isfinite(second[index])) return false;
-        maxDelta = std::max(maxDelta, std::abs(first[index] - second[index]));
-        matrix[index] = second[index];
+        if (!std::isfinite(matrix[index])) return false;
     }
-
-    if (maxDelta > 0.75f) return false;
 
     for (int index = 0; index < 4; ++index) {
         xMagnitude += matrix[index] * matrix[index];
@@ -468,11 +457,12 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
 
         if (!genericAi && !listedFriendly && !listedHostile) continue;
 
-        std::uint8_t lifeState = 0xFF;
-        if (!ReadValue(state.handle, entity + config.lifeStateOffset, lifeState) || lifeState != 0) continue;
+        std::uint8_t lifeState = 0;
+        const bool hasLifeState = ReadValue(state.handle, entity + config.lifeStateOffset, lifeState);
+        if (hasLifeState && lifeState != 0) continue;
 
-        std::int32_t team = 0;
-        if (!ReadValue(state.handle, entity + config.teamOffset, team)) continue;
+        std::int32_t team = -1;
+        const bool hasTeam = ReadValue(state.handle, entity + config.teamOffset, team);
 
         std::uint64_t weaponVtableRva = 0;
         std::wstring weaponName;
@@ -481,10 +471,10 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         bool friendly = listedFriendly;
         bool hostile = listedHostile;
 
-        if (team == 2) {
+        if (hasTeam && team == 2) {
             friendly = false;
             hostile = true;
-        } else if (team == 3) {
+        } else if (hasTeam && team == 3) {
             friendly = true;
             hostile = false;
         } else if (genericAi) {
@@ -525,8 +515,7 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         npc.friendly = friendly;
 
         if (ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
-            if (npc.health <= 0 || npc.health > 100000) continue;
-            npc.hasHealth = true;
+            npc.hasHealth = npc.health > 0 && npc.health <= 100000;
         }
 
         ++stats.validEntities;
