@@ -358,7 +358,7 @@ void StopWorker() {
     PublishSnapshot({}, ScanStats{});
 
     g_lastScanStatus.clear();
-    if (g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
+    if (g_overlayWindow) PublishRenderFrame(RECT{}, false, g_frameSnapshot.load(std::memory_order_acquire));
     SetOverlayStatus();
     SetWindowTextW(g_scanStatus, L"NPC scan: idle");
 }
@@ -397,13 +397,20 @@ void AutoAttachGame() {
     swprintf_s(text, L"Synergy attached | PID %lu", g_process.processId);
     SetWindowTextW(g_gameStatus, text);
     SetWindowTextW(g_offsetStatus, L"Client/engine layout verified | waiting for an active game view");
-    StartWorker();
+    if (!g_internalMode) StartWorker();
+    UpdateInternalUi(true);
 }
 
 void ToggleOverlay() {
+    if (g_internalMode) {
+        g_internalVisible = !g_internalVisible;
+        SaveConfigValue("internal_visible", g_internalVisible ? "true" : "false");
+        SetOverlayStatus();
+        UpdateInternalUi(false);
+        return;
+    }
     if (!g_overlayRunning) return;
     g_overlayVisible = !g_overlayVisible;
-    if (!g_overlayVisible && g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
     SetOverlayStatus();
 }
 
@@ -411,6 +418,8 @@ void RegisterSelectedHotkey() {
     UnregisterHotKey(g_mainWindow, HOTKEY_ID);
     const int selection = static_cast<int>(SendMessageW(g_hotkeyCombo, CB_GETCURSEL, 0, 0));
     g_hotkey = selection == 1 ? VK_INSERT : VK_F8;
+    g_config.hotkey = static_cast<std::int32_t>(g_hotkey);
+    SaveConfigValue("hotkey", std::to_string(g_hotkey));
 
     if (!RegisterHotKey(g_mainWindow, HOTKEY_ID, MOD_NOREPEAT, g_hotkey)) {
         SetWindowTextW(g_overlayStatus, L"Hotkey registration failed");
@@ -418,6 +427,78 @@ void RegisterSelectedHotkey() {
     }
 
     SetOverlayStatus();
+}
+
+void UpdateInternalUi(bool pollModule) {
+    if (pollModule && g_process.processId != 0) {
+        g_internalLoaded = IsInternalLoaded(g_process.processId);
+        if (!g_internalLoaded) g_internalReady = false;
+    }
+    const bool gameFound = g_process.handle && g_process.processId != 0;
+    if (g_injectButton) EnableWindow(g_injectButton, g_internalMode && gameFound && !g_internalLoaded);
+    if (g_unloadButton) EnableWindow(g_unloadButton, g_internalMode && gameFound && g_internalLoaded);
+    if (g_internalStatus) {
+        const std::wstring game = gameFound ? L"Game: detected" : L"Game: not detected";
+        const std::wstring module = g_internalLoaded ?
+            (g_internalReady ? L"Internal module: loaded and ready" : L"Internal module: loaded") :
+            L"Internal module: not loaded";
+        const std::wstring status = game + L" | " + module;
+        SetWindowTextW(g_internalStatus, status.c_str());
+    }
+}
+
+void SelectRenderMode(int selection) {
+    const bool nextInternal = selection == 1;
+    if (g_internalMode == nextInternal) {
+        UpdateInternalUi(true);
+        return;
+    }
+
+    g_internalMode = nextInternal;
+    g_config.renderMode = nextInternal ? 1 : 0;
+    SaveConfigValue("render_mode", nextInternal ? "1" : "0");
+
+    if (g_internalMode) {
+        g_workerPaused.store(true, std::memory_order_release);
+        StopWorker();
+        g_internalVisible = true;
+        g_config.internalVisible = true;
+        SaveConfigValue("internal_visible", "true");
+    } else {
+        g_internalVisible = false;
+        g_config.internalVisible = false;
+        SaveConfigValue("internal_visible", "false");
+        if (g_process.handle) StartWorker();
+    }
+
+    SetOverlayStatus();
+    UpdateInternalUi(true);
+    UpdateOverlay();
+}
+
+void InjectInternalModule() {
+    if (!g_internalMode || !g_process.processId || g_internalDllPath.empty()) return;
+    if (!std::filesystem::exists(g_internalDllPath)) {
+        SetWindowTextW(g_internalStatus, L"SynergyInternal.dll was not found beside the executable");
+        return;
+    }
+    g_internalReady = InjectInternal(g_process.processId, g_internalDllPath);
+    g_internalLoaded = IsInternalLoaded(g_process.processId);
+    UpdateInternalUi(false);
+    if (g_internalLoaded && !g_internalReady && g_internalStatus) {
+        SetWindowTextW(g_internalStatus, L"Internal module loaded, but D3D9 hook is not ready");
+    }
+}
+
+void UnloadInternalModule() {
+    if (!g_internalMode || !g_process.processId || g_internalDllPath.empty()) return;
+    const bool unloaded = UnloadInternal(g_process.processId, g_internalDllPath);
+    g_internalLoaded = IsInternalLoaded(g_process.processId);
+    g_internalReady = false;
+    UpdateInternalUi(false);
+    if (!unloaded && g_internalStatus) {
+        SetWindowTextW(g_internalStatus, L"Internal module unload failed; check the game state");
+    }
 }
 
 enum class PauseState {
@@ -460,6 +541,20 @@ void UpdateOverlay() {
         g_process.gameWindow = FindSynergyWindow(g_process.processId);
     }
 
+    if (now >= g_nextInternalPoll) {
+        g_nextInternalPoll = now + std::chrono::milliseconds(500);
+        UpdateInternalUi(true);
+    }
+
+    if (g_internalMode) {
+        g_workerPaused.store(true, std::memory_order_release);
+        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
+        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(snapshot));
+        SetWindowTextW(g_offsetStatus, L"Internal mode selected");
+        SetScanStatus(ScanStats{});
+        return;
+    }
+
     const PauseState pauseState = GetPauseState();
     const bool gameForeground = pauseState == PauseState::Active;
     g_workerPaused.store(!gameForeground);
@@ -467,8 +562,8 @@ void UpdateOverlay() {
     if (!gameForeground) {
         g_overlayWidth.store(0);
         g_overlayHeight.store(0);
-        auto hiddenSnapshot = g_frameSnapshot.load(std::memory_order_acquire);
-        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(hiddenSnapshot));
+        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
+        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, snapshot);
 
         if (pauseState == PauseState::GameMinimized) {
             SetWindowTextW(g_offsetStatus, L"Paused: game minimized");
@@ -476,10 +571,7 @@ void UpdateOverlay() {
             SetWindowTextW(g_offsetStatus, L"Paused: other app active");
         }
         g_gameWasForeground = false;
-
-        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
         SetScanStatus(snapshot ? snapshot->stats : ScanStats{});
-        PublishRenderFrame(RECT{}, false, std::move(snapshot));
         return;
     }
 
