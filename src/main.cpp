@@ -21,14 +21,19 @@ constexpr int ID_EXIT = 1004;
 constexpr int ID_HOTKEY = 1005;
 constexpr int ID_TIMER = 1006;
 constexpr int ID_MODE = 1007;
+constexpr int ID_FRIENDLY = 1008;
+constexpr int ID_BOX_STYLE = 1009;
 constexpr int HOTKEY_ID = 2001;
 
 HWND g_mainWindow = nullptr;
 HWND g_gameStatus = nullptr;
 HWND g_offsetStatus = nullptr;
 HWND g_overlayStatus = nullptr;
+HWND g_scanStatus = nullptr;
 HWND g_hotkeyCombo = nullptr;
 HWND g_modeCombo = nullptr;
+HWND g_friendlyCheck = nullptr;
+HWND g_boxStyleCombo = nullptr;
 HWND g_overlayWindow = nullptr;
 HINSTANCE g_instance = nullptr;
 Config g_config;
@@ -38,11 +43,15 @@ bool g_overlayRunning = false;
 bool g_overlayVisible = true;
 UINT g_hotkey = VK_F8;
 std::atomic_bool g_workerStop{true};
+std::atomic_bool g_showFriendlyNpc{false};
+std::atomic_int g_boxStyleSelection{1};
 std::atomic_int g_overlayWidth{0};
 std::atomic_int g_overlayHeight{0};
 std::thread g_worker;
 std::mutex g_markersMutex;
 std::vector<EntityMarker> g_latestMarkers;
+ScanStats g_latestScanStats;
+std::wstring g_lastScanStatus;
 
 std::wstring ExecutableDirectory() {
     std::wstring path(32768, L'\0');
@@ -51,11 +60,38 @@ std::wstring ExecutableDirectory() {
     return std::filesystem::path(path).parent_path().wstring();
 }
 
+BoxStyle SelectedBoxStyle() {
+    return g_boxStyleSelection.load() == 0 ? BoxStyle::TwoD : BoxStyle::ThreeD;
+}
+
 void SetOverlayStatus() {
     const wchar_t* state = !g_overlayRunning ? L"Overlay: stopped" : (g_overlayVisible ? L"Overlay: visible" : L"Overlay: hidden");
     const wchar_t* key = g_hotkey == VK_INSERT ? L"Insert" : L"F8";
-    std::wstring text = std::wstring(state) + L" | External | Hotkey: " + key;
+    const wchar_t* box = g_boxStyleSelection.load() == 0 ? L"2D" : L"3D";
+    const wchar_t* friendly = g_showFriendlyNpc.load() ? L"friendly ON" : L"friendly OFF";
+    std::wstring text = std::wstring(state) + L" | External | " + box + L" | " + friendly + L" | Hotkey: " + key;
     SetWindowTextW(g_overlayStatus, text.c_str());
+}
+
+void SetScanStatus(const ScanStats& stats) {
+    wchar_t text[256]{};
+    if (!stats.indexRead) {
+        wcscpy_s(text, L"NPC scan: failed to read entity index");
+    } else if (!stats.entityListRead) {
+        swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
+    } else if (!stats.matrixValid) {
+        swprintf_s(text, L"NPC scan: matrix unavailable | slots %d | pointers %d", stats.slotsRead, stats.nonNullPointers);
+    } else {
+        swprintf_s(text, L"NPC scan: slots %d | pointers %d | vtables %d | hostile %d | friendly %d | valid %d | boxes %d",
+            stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.hostileMatches,
+            stats.friendlyMatches, stats.validEntities, stats.projectedEntities);
+    }
+
+    const std::wstring value(text);
+    if (value != g_lastScanStatus) {
+        g_lastScanStatus = value;
+        SetWindowTextW(g_scanStatus, value.c_str());
+    }
 }
 
 void OverlayWorker() {
@@ -68,7 +104,12 @@ void OverlayWorker() {
         const auto loopStart = clock::now();
 
         if (loopStart >= nextEntityRead) {
-            entities = ReadHostileNpcs(g_process, g_config);
+            ScanStats stats;
+            entities = ReadNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), stats);
+            {
+                std::lock_guard<std::mutex> lock(g_markersMutex);
+                g_latestScanStats = stats;
+            }
             nextEntityRead = loopStart + std::chrono::milliseconds(250);
         }
 
@@ -79,17 +120,24 @@ void OverlayWorker() {
             float matrix[16]{};
             if (ReadWorldToScreenMatrix(g_process, g_config, matrix)) {
                 auto markers = ProjectNpcMarkers(entities, matrix, width, height);
+                const auto projected = static_cast<std::int32_t>(markers.size());
                 {
                     std::lock_guard<std::mutex> lock(g_markersMutex);
                     g_latestMarkers = std::move(markers);
+                    g_latestScanStats.matrixValid = true;
+                    g_latestScanStats.projectedEntities = projected;
                 }
             } else {
                 std::lock_guard<std::mutex> lock(g_markersMutex);
                 g_latestMarkers.clear();
+                g_latestScanStats.matrixValid = false;
+                g_latestScanStats.projectedEntities = 0;
             }
         } else {
             std::lock_guard<std::mutex> lock(g_markersMutex);
             g_latestMarkers.clear();
+            g_latestScanStats.matrixValid = false;
+            g_latestScanStats.projectedEntities = 0;
         }
 
         nextFrame += std::chrono::milliseconds(16);
@@ -105,7 +153,9 @@ void StopWorker() {
     {
         std::lock_guard<std::mutex> lock(g_markersMutex);
         g_latestMarkers.clear();
+        g_latestScanStats = {};
     }
+    g_lastScanStatus.clear();
 }
 
 void StopOverlay();
@@ -128,7 +178,7 @@ void FindGame() {
     } else if (!g_offsetsReady) {
         SetWindowTextW(g_offsetStatus, L"Offsets not configured");
     } else {
-        SetWindowTextW(g_offsetStatus, L"DLL layout verified | Hostile NPC filter enabled");
+        SetWindowTextW(g_offsetStatus, L"DLL layout verified | NPC scan enabled");
     }
 }
 
@@ -140,6 +190,7 @@ void StopOverlay() {
     CloseProcess(g_process);
     SetOverlayStatus();
     SetWindowTextW(g_gameStatus, L"Game: not attached");
+    SetScanStatus({});
 }
 
 void StartOverlay() {
@@ -164,6 +215,12 @@ void StartOverlay() {
     if (!g_overlayWindow && !CreateOverlayWindow(g_instance, g_overlayWindow)) {
         SetWindowTextW(g_overlayStatus, L"Overlay window creation failed");
         return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_markersMutex);
+        g_latestMarkers.clear();
+        g_latestScanStats = {};
     }
 
     g_overlayRunning = true;
@@ -198,8 +255,8 @@ void SelectOverlayMode() {
     if (selection == 1) {
         SendMessageW(g_modeCombo, CB_SETCURSEL, 0, 0);
         MessageBoxW(g_mainWindow,
-            L"Internal mode requires code injection or in-process hooks. This project is external-only, so Internal mode is disabled.",
-            L"SynergyOverlay", MB_OK | MB_ICONINFORMATION);
+            L"Synergy's client-plugin loader requires a Valve-signed module. An unsigned internal build would require disabling the module-signature protection or injecting code into the game. This build does neither; External remains available.",
+            L"Internal mode unavailable", MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -229,7 +286,13 @@ void UpdateOverlay() {
         g_overlayWidth.store(0);
         g_overlayHeight.store(0);
         RECT hiddenBounds{};
-        UpdateOverlayWindow(g_overlayWindow, hiddenBounds, {}, false);
+        UpdateOverlayWindow(g_overlayWindow, hiddenBounds, {}, false, SelectedBoxStyle());
+        ScanStats stats;
+        {
+            std::lock_guard<std::mutex> lock(g_markersMutex);
+            stats = g_latestScanStats;
+        }
+        SetScanStatus(stats);
         return;
     }
 
@@ -247,38 +310,51 @@ void UpdateOverlay() {
     g_overlayHeight.store(height);
 
     std::vector<EntityMarker> markers;
+    ScanStats stats;
     {
         std::lock_guard<std::mutex> lock(g_markersMutex);
         markers = g_latestMarkers;
+        stats = g_latestScanStats;
     }
 
-    UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, g_overlayVisible);
+    UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, g_overlayVisible, SelectedBoxStyle());
+    SetScanStatus(stats);
 }
 
 void CreateControls(HWND window) {
-    CreateWindowExW(0, L"STATIC", L"Synergy external overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
-    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Game: not found", WS_CHILD | WS_VISIBLE, 24, 62, 470, 24, window, nullptr, g_instance, nullptr);
-    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Offsets not configured", WS_CHILD | WS_VISIBLE, 24, 91, 470, 24, window, nullptr, g_instance, nullptr);
-    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Overlay: stopped | External | Hotkey: F8", WS_CHILD | WS_VISIBLE, 24, 120, 470, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Synergy NPC Overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
+    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Game: not found", WS_CHILD | WS_VISIBLE, 24, 56, 540, 24, window, nullptr, g_instance, nullptr);
+    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Offsets not configured", WS_CHILD | WS_VISIBLE, 24, 82, 540, 24, window, nullptr, g_instance, nullptr);
+    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Overlay: stopped | External | 3D | friendly OFF | Hotkey: F8", WS_CHILD | WS_VISIBLE, 24, 108, 550, 24, window, nullptr, g_instance, nullptr);
+    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: idle", WS_CHILD | WS_VISIBLE, 24, 136, 550, 38, window, nullptr, g_instance, nullptr);
 
-    CreateWindowExW(0, L"BUTTON", L"Find Synergy game", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FIND)), g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_START)), g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_STOP)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Find Synergy game", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 183, 150, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FIND)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 187, 183, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_START)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 330, 183, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_STOP)), g_instance, nullptr);
 
-    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 226, 110, 24, window, nullptr, g_instance, nullptr);
-    g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 221, 120, 150, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 244, 110, 24, window, nullptr, g_instance, nullptr);
+    g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 239, 120, 150, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
     SendMessageW(g_hotkeyCombo, CB_SETCURSEL, 0, 0);
 
-    CreateWindowExW(0, L"STATIC", L"Overlay mode:", WS_CHILD | WS_VISIBLE, 24, 270, 110, 24, window, nullptr, g_instance, nullptr);
-    g_modeCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 265, 220, 150, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_MODE)), g_instance, nullptr);
-    SendMessageW(g_modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"External"));
-    SendMessageW(g_modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Internal (disabled)"));
+    CreateWindowExW(0, L"STATIC", L"Overlay mode:", WS_CHILD | WS_VISIBLE, 24, 287, 110, 24, window, nullptr, g_instance, nullptr);
+    g_modeCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 282, 270, 150, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_MODE)), g_instance, nullptr);
+    SendMessageW(g_modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"External (read-only)"));
+    SendMessageW(g_modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Internal (Valve signature required)"));
     SendMessageW(g_modeCombo, CB_SETCURSEL, 0, 0);
 
-    CreateWindowExW(0, L"STATIC", L"Hostile NPCs only | HP and weapon details", WS_CHILD | WS_VISIBLE, 24, 315, 330, 24, window, nullptr, g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 365, 315, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
+    g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show friendly / neutral NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 330, 270, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
+    SendMessageW(g_friendlyCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+
+    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 371, 110, 24, window, nullptr, g_instance, nullptr);
+    g_boxStyleCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 366, 160, 120, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
+    SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2D box"));
+    SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3D box"));
+    SendMessageW(g_boxStyleCombo, CB_SETCURSEL, 1, 0);
+
+    CreateWindowExW(0, L"STATIC", L"F8 / Insert toggles the overlay. Green: hostile. Blue: friendly.", WS_CHILD | WS_VISIBLE, 24, 416, 445, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 475, 410, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
 }
 
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -297,6 +373,14 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
         if (identifier == ID_EXIT && HIWORD(wParam) == BN_CLICKED) DestroyWindow(window);
         if (identifier == ID_HOTKEY && HIWORD(wParam) == CBN_SELCHANGE) RegisterSelectedHotkey();
         if (identifier == ID_MODE && HIWORD(wParam) == CBN_SELCHANGE) SelectOverlayMode();
+        if (identifier == ID_FRIENDLY && HIWORD(wParam) == BN_CLICKED) {
+            g_showFriendlyNpc.store(SendMessageW(g_friendlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            SetOverlayStatus();
+        }
+        if (identifier == ID_BOX_STYLE && HIWORD(wParam) == CBN_SELCHANGE) {
+            g_boxStyleSelection.store(static_cast<int>(SendMessageW(g_boxStyleCombo, CB_GETCURSEL, 0, 0)));
+            SetOverlayStatus();
+        }
         return 0;
     }
 
@@ -343,7 +427,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (!RegisterClassExW(&windowClass)) return 1;
 
     g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 520, 405, nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 600, 500, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
 
     SetWindowTextW(g_offsetStatus, g_offsetsReady ? L"Offsets loaded from config.json" : L"Offsets not configured");
