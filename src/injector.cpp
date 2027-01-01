@@ -191,3 +191,46 @@ bool InjectInternal(DWORD processId, const std::wstring& dllPath) {
 bool UnloadInternal(DWORD processId, const std::wstring& dllPath) {
     return Unload(processId, dllPath);
 }
+
+bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics) {
+    diagnostics = {};
+    HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+        PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, processId);
+    if (!process) return false;
+
+    const auto remoteDll = FindModule(processId, L"SynergyInternal.dll");
+    if (!remoteDll) {
+        CloseHandle(process);
+        return false;
+    }
+
+    HMODULE localDll = LoadLibraryExW(L"SynergyInternal.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!localDll) {
+        CloseHandle(process);
+        return false;
+    }
+
+    const auto function = GetProcAddress(localDll, "SynergyInternalGetDiagnostics");
+    const auto remoteFunction = function ?
+        remoteDll + reinterpret_cast<std::uintptr_t>(function) -
+            reinterpret_cast<std::uintptr_t>(localDll) : 0;
+    LPVOID remoteBuffer = VirtualAllocEx(process, nullptr, sizeof(InternalDiagnostics),
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+    bool success = false;
+    if (remoteFunction && remoteBuffer) {
+        DWORD result = 0;
+        success = RunRemoteThread(process, remoteFunction, remoteBuffer, 3000, &result) &&
+            result == 1;
+        if (success) {
+            SIZE_T bytesRead = 0;
+            success = ReadProcessMemory(process, remoteBuffer, &diagnostics,
+                sizeof(diagnostics), &bytesRead) && bytesRead == sizeof(diagnostics);
+        }
+    }
+
+    if (remoteBuffer) VirtualFreeEx(process, remoteBuffer, 0, MEM_RELEASE);
+    FreeLibrary(localDll);
+    CloseHandle(process);
+    return success;
+}
