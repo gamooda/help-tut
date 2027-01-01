@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SynergyOverlay LANGUAGES CXX)
+project(SynergyOverlay LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ add_executable(SynergyOverlay WIN32
     src/config.cpp
     src/process.cpp
     src/overlay.cpp
+    src/app.rc
 )
 
 target_compile_definitions(SynergyOverlay PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
