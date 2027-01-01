@@ -13,7 +13,6 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
-#include <shellscalingapi.h>
 #include <utility>
 
 namespace {
@@ -435,7 +434,6 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
     g_offsetsReady = LoadConfig(configPath, g_config) && OffsetsConfigured(g_config);
 
