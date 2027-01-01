@@ -2,6 +2,7 @@
 #include "process.hpp"
 #include "overlay.hpp"
 #include "injector.hpp"
+#include "internal_api.hpp"
 
 #include <windows.h>
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <cctype>
 #include <iterator>
 #include <memory>
+#include <array>
 
 namespace {
 constexpr int ID_EXIT = 1004;
@@ -70,6 +72,11 @@ std::atomic_int g_boxStyleSelection{1};
 std::atomic_int g_overlayWidth{0};
 std::atomic_int g_overlayHeight{0};
 std::thread g_worker;
+std::atomic_bool g_scanWorkerStop{true};
+std::thread g_scanWorker;
+std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> g_cachedEntities;
+std::atomic<ScanStats> g_fullScanStats{ScanStats{}};
+std::atomic<double> g_windowUpdateMs{0.0};
 struct FrameSnapshot {
     std::vector<EntityMarker> markers;
     ScanStats stats;
@@ -127,6 +134,12 @@ std::chrono::steady_clock::time_point g_nextWindowRefresh{};
 std::wstring g_configPath;
 std::wstring g_internalDllPath;
 std::chrono::steady_clock::time_point g_nextInternalPoll{};
+HANDLE g_internalSettingsMapping = nullptr;
+InternalSharedSettings* g_internalSharedSettings = nullptr;
+RECT g_lastRenderBounds{};
+bool g_hasLastRenderBounds = false;
+bool g_lastRenderVisible = false;
+int g_lastRenderStyle = 1;
 
 void UpdateInternalUi(bool pollModule);
 void UpdateOverlay();
@@ -136,6 +149,67 @@ std::wstring ExecutableDirectory() {
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     path.resize(length);
     return std::filesystem::path(path).parent_path().wstring();
+}
+
+void WriteSpikeLog(const wchar_t* operation, double elapsedMs) {
+    static std::atomic<ULONGLONG> lastWrite{0};
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG previous = lastWrite.load(std::memory_order_relaxed);
+    if (now - previous < 250 || !lastWrite.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+
+    wchar_t message[320]{};
+    const int length = swprintf_s(message, L"%llu | %s | %.3f ms\r\n",
+        static_cast<unsigned long long>(now), operation, elapsedMs);
+    if (length <= 0) return;
+
+    char utf8[640]{};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, message, length, utf8,
+        static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+    if (bytes <= 0) return;
+
+    const std::wstring path = (std::filesystem::path(ExecutableDirectory()) / L"synergy_overlay.log").wstring();
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, utf8, static_cast<DWORD>(bytes), &written, nullptr);
+    CloseHandle(file);
+}
+
+void PublishInternalSettings() {
+    if (!g_internalSharedSettings) return;
+    InterlockedExchange(&g_internalSharedSettings->maxDistance,
+        static_cast<LONG>(std::lround(g_maxDistance.load())));
+    InterlockedExchange(&g_internalSharedSettings->showFriendly,
+        g_showFriendlyNpc.load() ? 1 : 0);
+    InterlockedExchange(&g_internalSharedSettings->boxStyle,
+        g_boxStyleSelection.load());
+    InterlockedExchange(&g_internalSharedSettings->internalVisible,
+        g_internalVisible ? 1 : 0);
+    InterlockedExchange(&g_internalSharedSettings->hotkey, static_cast<LONG>(g_hotkey));
+}
+
+bool InitializeInternalSettings() {
+    g_internalSettingsMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+        PAGE_READWRITE, 0, sizeof(InternalSharedSettings), kInternalSettingsMappingName);
+    if (!g_internalSettingsMapping) return false;
+    g_internalSharedSettings = static_cast<InternalSharedSettings*>(
+        MapViewOfFile(g_internalSettingsMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+            sizeof(InternalSharedSettings)));
+    if (!g_internalSharedSettings) {
+        CloseHandle(g_internalSettingsMapping);
+        g_internalSettingsMapping = nullptr;
+        return false;
+    }
+    PublishInternalSettings();
+    return true;
+}
+
+void CloseInternalSettings() {
+    if (g_internalSharedSettings) UnmapViewOfFile(g_internalSharedSettings);
+    if (g_internalSettingsMapping) CloseHandle(g_internalSettingsMapping);
+    g_internalSharedSettings = nullptr;
+    g_internalSettingsMapping = nullptr;
 }
 
 BoxStyle SelectedBoxStyle() {
