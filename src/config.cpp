@@ -119,6 +119,7 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.internalVisible = ReadValue(json, "internal_visible") != "false";
     config.boxStyle = static_cast<std::int32_t>(Number(ReadValue(json, "box_style"), config.boxStyle));
     config.hotkey = static_cast<std::int32_t>(Number(ReadValue(json, "hotkey"), config.hotkey));
+    config.renderMode = static_cast<std::int32_t>(Number(ReadValue(json, "render_mode"), config.renderMode));
     return true;
 }
 
