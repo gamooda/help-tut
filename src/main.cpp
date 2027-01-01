@@ -313,7 +313,7 @@ void UpdateOverlay() {
     const auto now = std::chrono::steady_clock::now();
     if ((!g_process.gameWindow || !IsWindow(g_process.gameWindow)) && now >= g_nextWindowRefresh) {
         g_nextWindowRefresh = now + std::chrono::milliseconds(500);
-        g_process.gameWindow = FindWindowForProcess(g_process.processId);
+        g_process.gameWindow = FindSynergyWindow(g_process.processId);
     }
 
     const bool gameForeground = IsGameForeground();
