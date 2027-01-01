@@ -1,0 +1,60 @@
+name: Build SynergyOverlay
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure x64 Release
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package executable and config
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $package = Join-Path $PWD "package"
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+          Copy-Item "build/Release/SynergyOverlay.exe" $package
+          Copy-Item "config.json" $package
+          Compress-Archive -Path (Join-Path $package "*") -DestinationPath "synergy_overlay.zip" -Force
+          if (-not (Test-Path "synergy_overlay.zip")) { throw "Package archive was not created" }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SynergyOverlay-${{ github.sha }}
+          path: |
+            build/Release/SynergyOverlay.exe
+            config.json
+            synergy_overlay.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Commit package to repository
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add synergy_overlay.zip
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Add packaged SynergyOverlay build"
+            git push
+          }
