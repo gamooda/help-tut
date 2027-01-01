@@ -585,8 +585,7 @@ bool ProbeExistingDevice(IDirect3D9* d3d, HWND window, bool isEx) {
 }
 
 bool InstallFactoryHooks() {
-    g_d3d9Module = GetModuleHandleW(L"d3d9.dll");
-    if (!g_d3d9Module) g_d3d9Module = LoadLibraryW(L"d3d9.dll");
+    g_d3d9Module = LoadLibraryW(L"d3d9.dll");
     if (!g_d3d9Module) {
         g_lastError.store(1, std::memory_order_release);
         return false;
@@ -608,6 +607,8 @@ bool InstallFactoryHooks() {
 
     const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
     const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
+    if (create9) g_originalCreate9 = create9;
+    if (create9Ex) g_originalCreate9Ex = create9Ex;
 
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
