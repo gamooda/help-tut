@@ -100,8 +100,9 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.collisionMinsOffset = Number(ReadValue(json, "collision_mins_offset"), config.collisionMinsOffset);
     config.collisionMaxsOffset = Number(ReadValue(json, "collision_maxs_offset"), config.collisionMaxsOffset);
     config.healthOffset = Number(ReadValue(json, "health_offset"), config.healthOffset);
-    config.maxHealthOffset = Number(ReadValue(json, "max_health_offset"), config.maxHealthOffset);
     config.armorOffset = Number(ReadValue(json, "armor_offset"), config.armorOffset);
+    config.teamOffset = Number(ReadValue(json, "team_offset"), config.teamOffset);
+    config.lifeStateOffset = Number(ReadValue(json, "life_state_offset"), config.lifeStateOffset);
     config.activeWeaponOffset = Number(ReadValue(json, "active_weapon_offset"), config.activeWeaponOffset);
     config.engineViewRootRva = Number(ReadValue(json, "engine_view_root_rva"), config.engineViewRootRva);
     config.viewRootVtableCheckOffset = Number(ReadValue(json, "view_root_vtable_check_offset"), config.viewRootVtableCheckOffset);
@@ -129,7 +130,8 @@ bool OffsetsConfigured(const Config& config) {
            config.collisionMinsOffset != 0 &&
            config.collisionMaxsOffset != 0 &&
            config.healthOffset != 0 &&
-           config.maxHealthOffset != 0 &&
+           config.teamOffset != 0 &&
+           config.lifeStateOffset != 0 &&
            config.activeWeaponOffset != 0 &&
            config.engineViewRootRva != 0 &&
            config.viewRootExpectedMethodRva != 0 &&
