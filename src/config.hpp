@@ -15,11 +15,10 @@ struct Config {
     std::uint64_t originOffset = 0;
     std::uint64_t collisionMinsOffset = 0;
     std::uint64_t collisionMaxsOffset = 0;
-    std::uint64_t healthOffset = 0;
-    std::uint64_t armorOffset = 0;
     std::uint64_t teamOffset = 0;
     std::uint64_t lifeStateOffset = 0;
     std::uint64_t activeWeaponOffset = 0;
+    std::uint64_t clientInterfaceRegistryRva = 0;
     std::uint64_t engineViewRootRva = 0;
     std::uint64_t viewRootVtableCheckOffset = 0;
     std::uint64_t viewRootExpectedMethodRva = 0;
