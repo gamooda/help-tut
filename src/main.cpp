@@ -84,6 +84,10 @@ void StartOverlay() {
         SetWindowTextW(g_offsetStatus, L"Offsets not configured");
         return;
     }
+    if (!g_process.offsetsResolved) {
+        SetWindowTextW(g_offsetStatus, L"Could not resolve configured offsets or signatures");
+        return;
+    }
     if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) {
         SetWindowTextW(g_gameStatus, L"Game process found, but its window is unavailable");
         return;
