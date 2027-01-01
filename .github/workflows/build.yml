@@ -126,8 +126,24 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Publish SynergyOverlay 0.3.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { throw "Unable to list releases" }
+          if ($releases -contains "v0.3.0") {
+            gh release upload v0.3.0 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create v0.3.0 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.0" --target $env:GITHUB_SHA --latest --notes "Win32/x86. One executable offers External and Internal modes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functions."
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Release publish failed" }
+
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.0'
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
