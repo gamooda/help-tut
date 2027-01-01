@@ -68,8 +68,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
-          if ($releases -notcontains "v0.1.3") {
-            gh release create v0.1.3 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.3" --notes "NPC overlay with resilient entity reads, hostile/friendly filter, selectable 2D/3D collision boxes, near-plane clipping, and live scan diagnostics. Internal mode remains unavailable without a Valve-signed plugin."
+          if ($releases -notcontains "v0.1.4") {
+            gh release create v0.1.4 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.4" --notes "Auto-attaching NPC overlay with life-state/team filtering, selectable 2D/3D boxes, stable camera sampling, in-game focus gating, and scan diagnostics."
           }
 
       - name: Publish tagged GitHub Release
