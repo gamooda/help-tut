@@ -99,6 +99,7 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.collisionMaxsOffset = Number(ReadValue(json, "collision_maxs_offset"), config.collisionMaxsOffset);
     config.healthOffset = Number(ReadValue(json, "health_offset"), config.healthOffset);
     config.maxHealthOffset = Number(ReadValue(json, "max_health_offset"), config.maxHealthOffset);
+    config.armorOffset = Number(ReadValue(json, "armor_offset"), config.armorOffset);
     config.activeWeaponOffset = Number(ReadValue(json, "active_weapon_offset"), config.activeWeaponOffset);
     config.engineViewRootRva = Number(ReadValue(json, "engine_view_root_rva"), config.engineViewRootRva);
     config.viewRootVtableCheckOffset = Number(ReadValue(json, "view_root_vtable_check_offset"), config.viewRootVtableCheckOffset);
