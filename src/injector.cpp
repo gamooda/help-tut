@@ -5,6 +5,7 @@
 #include <vector>
 #include <cwchar>
 #include <cstdint>
+#include "internal_api.hpp"
 
 namespace {
 struct RemoteModule {
