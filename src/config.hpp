@@ -31,6 +31,10 @@ struct Config {
     std::vector<std::uint64_t> friendlyNpcVtableRvas;
     std::vector<std::uint64_t> weaponVtableRvas;
     float maxDistance = 5000.0f;
+    bool showFriendlyNpc = false;
+    bool internalVisible = true;
+    std::int32_t boxStyle = 1;
+    std::int32_t hotkey = 0x77;
 };
 
 bool LoadConfig(const std::wstring& path, Config& config);
