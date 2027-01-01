@@ -177,9 +177,10 @@ bool IsLikelyHostileWeapon(std::uint64_t vtableRva, const Config& config) {
 
 bool ResolveWeapon(HANDLE process, const ProcessState& state, const Config& config,
     const std::vector<std::uint32_t>& entityPointers, const std::vector<bool>& slotRead,
-    std::uintptr_t entity, std::uint64_t& weaponVtableRva, std::wstring& weaponName) {
+    std::uintptr_t entity, std::uint64_t activeWeaponOffset,
+    std::uint64_t& weaponVtableRva, std::wstring& weaponName) {
     std::uint32_t handle = 0xFFFFFFFF;
-    if (!ReadValue(process, entity + config.activeWeaponOffset, handle) || handle == 0xFFFFFFFF) return false;
+    if (activeWeaponOffset == 0 || !ReadValue(process, entity + activeWeaponOffset, handle) || handle == 0xFFFFFFFF) return false;
 
     const std::uint32_t index = handle & 0xFFF;
     if (index >= entityPointers.size() || !slotRead[index]) return false;
@@ -767,24 +768,26 @@ bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, fl
     return ReadStableMatrixAt(state.handle, matrixAddress, matrix);
 }
 
-std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats) {
-    std::vector<WorldNpc> entities;
+std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& config,
+    bool showFriendly, ScanStats& stats) {
+    std::vector<CachedNpc> cached;
     stats = {};
 
-    if (!state.handle || !state.layoutValidated || state.clientBase == 0) return entities;
+    if (!state.handle || !state.layoutValidated || state.clientBase == 0) return cached;
 
     std::int32_t highestIndex = -1;
-    if (!ReadValue(state.handle, state.clientBase + config.highestEntityIndexRva, highestIndex)) return entities;
+    if (!ReadValue(state.handle, state.clientBase + config.highestEntityIndexRva, highestIndex)) return cached;
     stats.indexRead = true;
     stats.highestIndex = highestIndex;
 
-    if (highestIndex < 0) {
+    const std::int32_t scanHighest = std::max(highestIndex, static_cast<std::int32_t>(config.maxEntityIndex));
+    if (scanHighest < 0) {
         stats.entityListRead = true;
-        return entities;
+        return cached;
     }
 
-    highestIndex = std::min(highestIndex, static_cast<std::int32_t>(config.maxEntityIndex));
-    const std::size_t entryCount = static_cast<std::size_t>(highestIndex) + 1;
+    const std::size_t entryCount = static_cast<std::size_t>(
+        std::min(scanHighest, static_cast<std::int32_t>(config.maxEntityIndex))) + 1;
     std::vector<std::uint32_t> entityPointers(entryCount, 0);
     std::vector<bool> slotRead(entryCount, false);
 
@@ -820,6 +823,7 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
     }
 
     stats.entityListRead = stats.slotsRead > 0;
+    auto classMetadata = ReadClientClassMetadata(state.handle, state, config, stats);
 
     for (std::size_t index = 0; index < entryCount; ++index) {
         if (!slotRead[index]) continue;
@@ -838,31 +842,52 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         const bool listedFriendly = ContainsVtable(config.friendlyNpcVtableRvas, vtableRva);
         const bool listedHostile = ContainsVtable(config.hostileNpcVtableRvas, vtableRva) && !genericAi;
 
-        if (!genericAi && !listedFriendly && !listedHostile) continue;
+        const std::string rttiName = ReadRttiClassName(state.handle, state, vtable);
+        const auto classIt = classMetadata.find(rttiName);
+        const bool hasClientClass = classIt != classMetadata.end();
+        const std::string networkName = hasClientClass ? classIt->second.networkName : rttiName;
+        const bool classHostile = IsHostileClassName(networkName);
+        const bool classFriendly = IsFriendlyClassName(networkName);
+        const bool recognizedClass = genericAi || listedFriendly || listedHostile ||
+            classHostile || classFriendly || hasClientClass;
 
-        std::uint8_t lifeState = 0;
-        const bool hasLifeState = ReadValue(state.handle, entity + config.lifeStateOffset, lifeState);
-        if (hasLifeState && lifeState != 0) continue;
+        const NetvarOffsets classOffsets = hasClientClass ? classIt->second.offsets : NetvarOffsets{};
+        const std::uint64_t teamOffset = classOffsets.team != 0 ? classOffsets.team : config.teamOffset;
+        const std::uint64_t lifeStateOffset = classOffsets.lifeState != 0 ? classOffsets.lifeState : config.lifeStateOffset;
+        const std::uint64_t activeWeaponOffset = classOffsets.activeWeapon != 0 ?
+            classOffsets.activeWeapon : config.activeWeaponOffset;
 
         std::int32_t team = -1;
-        const bool hasTeam = ReadValue(state.handle, entity + config.teamOffset, team);
+        const bool hasTeam = teamOffset != 0 && ReadValue(state.handle, entity + teamOffset, team);
+        const bool teamHostile = hasTeam && team == 2;
+        const bool teamFriendly = hasTeam && team == 3;
+
+        if (!recognizedClass && !teamHostile) continue;
+        ++stats.classMatches;
+        if (teamHostile || teamFriendly) ++stats.teamMatches;
+
+        std::uint8_t lifeState = 0;
+        const bool hasLifeState = lifeStateOffset != 0 &&
+            ReadValue(state.handle, entity + lifeStateOffset, lifeState);
+        if (hasLifeState && lifeState != 0) continue;
+        ++stats.lifeStatePassed;
 
         std::uint64_t weaponVtableRva = 0;
         std::wstring weaponName;
-        ResolveWeapon(state.handle, state, config, entityPointers, slotRead, entity, weaponVtableRva, weaponName);
+        ResolveWeapon(state.handle, state, config, entityPointers, slotRead,
+            entity, activeWeaponOffset, weaponVtableRva, weaponName);
 
-        bool friendly = listedFriendly;
-        bool hostile = listedHostile;
+        bool friendly = listedFriendly || classFriendly;
+        bool hostile = listedHostile || classHostile;
 
-        if (hasTeam && team == 2) {
+        if (teamHostile) {
             friendly = false;
             hostile = true;
-        } else if (hasTeam && team == 3) {
+        } else if (teamFriendly) {
             friendly = true;
             hostile = false;
-        } else if (genericAi) {
+        } else if (genericAi && !friendly && !hostile) {
             hostile = IsLikelyHostileWeapon(weaponVtableRva, config);
-            friendly = false;
         }
 
         if (!friendly && !hostile) continue;
@@ -873,32 +898,77 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
             ++stats.hostileMatches;
         }
 
+        CachedNpc entry;
+        entry.identity = entity;
+        entry.vtableRva = vtableRva;
+        entry.className = networkName;
+        entry.team = team;
+        entry.friendly = friendly;
+        entry.weapon = std::move(weaponName);
+        entry.netvars = classOffsets;
+        entry.name = classHostile ? ClassLabel(networkName) : NpcName(vtableRva,
+            genericAi && hostile && team != 2 ? 2 : team, weaponVtableRva);
+        cached.push_back(std::move(entry));
+    }
+
+    return cached;
+}
+
+std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Config& config,
+    const std::vector<CachedNpc>& cached, ScanStats& stats) {
+    std::vector<WorldNpc> entities;
+    entities.reserve(cached.size());
+    stats.lifeStatePassed = 0;
+    stats.bboxPassed = 0;
+    stats.validEntities = 0;
+
+    if (!state.handle) return entities;
+
+    for (const auto& entry : cached) {
+        const std::uint64_t lifeStateOffset = entry.netvars.lifeState != 0 ?
+            entry.netvars.lifeState : config.lifeStateOffset;
+        std::uint8_t lifeState = 0;
+        if (lifeStateOffset != 0 &&
+            ReadValue(state.handle, entry.identity + lifeStateOffset, lifeState) &&
+            lifeState != 0) continue;
+        ++stats.lifeStatePassed;
+
         Vec3 origin{};
         Vec3 mins{};
         Vec3 maxs{};
-        if (!ReadValue(state.handle, entity + config.originOffset, origin)) continue;
-        if (!ReadValue(state.handle, entity + config.collisionMinsOffset, mins)) continue;
-        if (!ReadValue(state.handle, entity + config.collisionMaxsOffset, maxs)) continue;
+        if (!ReadValue(state.handle, entry.identity + config.originOffset, origin)) continue;
+        if (!ReadValue(state.handle, entry.identity + config.collisionMinsOffset, mins)) continue;
+        if (!ReadValue(state.handle, entry.identity + config.collisionMaxsOffset, maxs)) continue;
 
         if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) continue;
         if (!std::isfinite(mins.x) || !std::isfinite(mins.y) || !std::isfinite(mins.z)) continue;
         if (!std::isfinite(maxs.x) || !std::isfinite(maxs.y) || !std::isfinite(maxs.z)) continue;
         if (mins.x >= maxs.x || mins.y >= maxs.y || mins.z >= maxs.z) continue;
-        if (maxs.z - mins.z < 4.0f || maxs.z - mins.z > 1200.0f) continue;
+        const float height = maxs.z - mins.z;
+        if (height < 0.25f || height > 2000.0f) continue;
+        ++stats.bboxPassed;
 
         WorldNpc npc;
-        npc.identity = entity;
+        npc.identity = entry.identity;
         npc.origin = {origin.x, origin.y, origin.z};
         npc.mins = {mins.x, mins.y, mins.z};
         npc.maxs = {maxs.x, maxs.y, maxs.z};
-        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 2 : team;
-        npc.name = NpcName(vtableRva, displayTeam, weaponVtableRva);
-        npc.weapon = std::move(weaponName);
-        npc.team = team;
-        npc.friendly = friendly;
+        npc.name = entry.name;
+        npc.weapon = entry.weapon;
+        npc.team = entry.team;
+        npc.friendly = entry.friendly;
 
-        if (config.healthOffset != 0 && ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
-            npc.hasHealth = npc.health > 0 && npc.health <= 100000;
+        if (entry.netvars.health != 0 &&
+            ReadValue(state.handle, entry.identity + entry.netvars.health, npc.health)) {
+            npc.hasHealth = npc.health >= 0 && npc.health <= 100000;
+        }
+        if (entry.netvars.maxHealth != 0 &&
+            ReadValue(state.handle, entry.identity + entry.netvars.maxHealth, npc.maxHealth)) {
+            npc.hasMaxHealth = npc.maxHealth > 0 && npc.maxHealth <= 100000;
+        }
+        if (entry.netvars.armor != 0 &&
+            ReadValue(state.handle, entry.identity + entry.netvars.armor, npc.armor)) {
+            npc.hasArmor = npc.armor >= 0 && npc.armor <= 100000;
         }
 
         ++stats.validEntities;
@@ -991,11 +1061,14 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
         std::wstring details;
         if (entity.hasHealth) {
             details = L"HP " + std::to_wstring(entity.health);
+            if (entity.hasMaxHealth) details += L"/" + std::to_wstring(entity.maxHealth);
         } else {
             details = L"HP —";
         }
 
-        details += L"  |  ARM —";
+        if (entity.hasArmor) {
+            details += L"  |  ARM " + std::to_wstring(entity.armor);
+        }
 
         if (!entity.weapon.empty()) {
             details += L"  |  ";
