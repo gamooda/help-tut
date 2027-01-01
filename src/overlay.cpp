@@ -175,6 +175,7 @@ void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<Enti
         SetWindowPos(window, HWND_TOPMOST, bounds.left, bounds.top,
             bounds.right - bounds.left, bounds.bottom - bounds.top,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(window, nullptr, FALSE);
         g_lastBounds = bounds;
         g_hasBounds = true;
     }
