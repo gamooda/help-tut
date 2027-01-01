@@ -269,7 +269,7 @@ bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]
         matrix[index] = second[index];
     }
 
-    if (maxDelta > 0.12f) return false;
+    if (maxDelta > 0.75f) return false;
 
     for (int index = 0; index < 4; ++index) {
         xMagnitude += matrix[index] * matrix[index];
@@ -525,7 +525,8 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         npc.friendly = friendly;
 
         if (ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
-            npc.hasHealth = npc.health > 0 && npc.health <= 100000;
+            if (npc.health <= 0 || npc.health > 100000) continue;
+            npc.hasHealth = true;
         }
 
         ++stats.validEntities;
