@@ -18,6 +18,9 @@ struct ProcessState {
     std::uintptr_t moduleBase = 0;
     std::uint32_t moduleSize = 0;
     HWND gameWindow = nullptr;
+    std::uintptr_t resolvedEntityListOffset = 0;
+    std::uintptr_t resolvedViewMatrixOffset = 0;
+    bool offsetsResolved = false;
 };
 
 DWORD FindSynergyProcess();
