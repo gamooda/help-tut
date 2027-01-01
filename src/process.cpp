@@ -217,8 +217,16 @@ bool AttachProcess(ProcessState& state, const Config& config) {
         return false;
     }
 
-    float matrix[16]{};
-    state.layoutValidated = ReadWorldToScreenMatrix(state, config, matrix);
+    std::uintptr_t viewRoot = 0;
+    std::uintptr_t viewVtable = 0;
+    std::uintptr_t expectedMethod = 0;
+    state.layoutValidated =
+        ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) &&
+        viewRoot != 0 &&
+        ReadPointer(state.handle, viewRoot, 4, viewVtable) &&
+        viewVtable != 0 &&
+        ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod) &&
+        expectedMethod == state.engineBase + config.viewRootExpectedMethodRva;
     return true;
 }
 
@@ -308,14 +316,13 @@ std::vector<WorldNpc> ReadHostileNpcs(const ProcessState& state, const Config& c
     for (const auto entity : entityPointers) {
         if (entity < 0x10000) continue;
 
+        std::uint32_t vtable = 0;
+        if (!ReadValue(state.handle, entity, vtable)) continue;
+        if (!IsHostileNpcVtable(vtable, state, config)) continue;
+
         SIZE_T entityBytesRead = 0;
         if (!ReadProcessMemory(state.handle, reinterpret_cast<LPCVOID>(entity),
             objectData.data(), objectData.size(), &entityBytesRead) || entityBytesRead != objectData.size()) continue;
-
-        std::uint32_t vtable = 0;
-        std::memcpy(&vtable, objectData.data(), sizeof(vtable));
-
-        if (!IsHostileNpcVtable(vtable, state, config)) continue;
 
         WorldNpc npc;
         const auto vtableRva = static_cast<std::uint64_t>(vtable - state.clientBase);
