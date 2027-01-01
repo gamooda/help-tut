@@ -8,6 +8,9 @@
 #include <limits>
 #include <vector>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
+#include <cctype>
 
 namespace {
 struct Vec3 {
@@ -248,27 +251,407 @@ bool ResolveMatrixAddress(const ProcessState& state, const Config& config, std::
 }
 
 bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]) {
-    SIZE_T bytesRead = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), matrix, sizeof(float) * 16, &bytesRead) ||
-        bytesRead != sizeof(float) * 16) return false;
+    std::array<float, 16> first{};
+    std::array<float, 16> second{};
+    bool matched = false;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        SIZE_T firstRead = 0;
+        SIZE_T secondRead = 0;
+        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), first.data(), sizeof(first), &firstRead) ||
+            firstRead != sizeof(first)) continue;
+        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), second.data(), sizeof(second), &secondRead) ||
+            secondRead != sizeof(second)) continue;
+        if (std::memcmp(first.data(), second.data(), sizeof(first)) == 0) {
+            matched = true;
+            break;
+        }
+    }
+
+    if (!matched) return false;
 
     float xMagnitude = 0.0f;
     float yMagnitude = 0.0f;
     float wMagnitude = 0.0f;
 
     for (int index = 0; index < 16; ++index) {
-        if (!std::isfinite(matrix[index])) return false;
+        if (!std::isfinite(second[index])) return false;
     }
 
     for (int index = 0; index < 4; ++index) {
-        xMagnitude += matrix[index] * matrix[index];
-        yMagnitude += matrix[4 + index] * matrix[4 + index];
-        wMagnitude += matrix[12 + index] * matrix[12 + index];
+        xMagnitude += second[index] * second[index];
+        yMagnitude += second[4 + index] * second[4 + index];
+        wMagnitude += second[12 + index] * second[12 + index];
     }
 
     if (xMagnitude < 0.000001f || yMagnitude < 0.000001f || wMagnitude < 0.000001f) return false;
+    std::copy(second.begin(), second.end(), matrix);
     return true;
 }
+struct ClientClassInfo {
+    std::string networkName;
+    NetvarOffsets offsets;
+};
+
+bool IsModuleAddress(const ProcessState& state, std::uintptr_t address, std::size_t size = 1) {
+    return address >= state.clientBase &&
+        address <= state.clientBase + state.clientSize &&
+        size <= state.clientBase + state.clientSize - address;
+}
+
+bool ReadRemoteString(HANDLE process, std::uintptr_t address, std::string& value, std::size_t maxLength = 128) {
+    value.clear();
+    if (address < 0x10000 || maxLength == 0) return false;
+
+    std::array<char, 128> buffer{};
+    const std::size_t requested = std::min(maxLength, buffer.size());
+    SIZE_T bytesRead = 0;
+    if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), buffer.data(), requested, &bytesRead) && bytesRead > 0) {
+        for (std::size_t index = 0; index < bytesRead; ++index) {
+            const unsigned char character = static_cast<unsigned char>(buffer[index]);
+            if (character == 0) return !value.empty();
+            if (character < 32 || character > 126) return false;
+            value.push_back(static_cast<char>(character));
+        }
+        return false;
+    }
+
+    for (std::size_t index = 0; index < maxLength; ++index) {
+        char character = 0;
+        if (!ReadValue(process, address + index, character)) return false;
+        const unsigned char valueByte = static_cast<unsigned char>(character);
+        if (valueByte == 0) return !value.empty();
+        if (valueByte < 32 || valueByte > 126) return false;
+        value.push_back(character);
+    }
+    return false;
+}
+
+std::string NormalizeClassName(std::string value) {
+    if (value.rfind(".?AV", 0) == 0 || value.rfind(".?AU", 0) == 0) value.erase(0, 4);
+    if (value.rfind("??_R0?AV", 0) == 0 || value.rfind("??_R0?AU", 0) == 0) {
+        const auto marker = value.find("@@", 8);
+        if (marker != std::string::npos) value = value.substr(8, marker - 8);
+    }
+    while (value.size() >= 2 && value.substr(value.size() - 2) == "@@") value.resize(value.size() - 2);
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    return value;
+}
+
+bool IsHostileClassName(const std::string& value) {
+    const std::string name = NormalizeClassName(value);
+    constexpr std::array<const char*, 18> tokens{{
+        "scanner", "cityscanner", "npc_cscanner", "manhack", "strider",
+        "metropolice", "combine", "antlion", "barnacle", "gunship",
+        "rollermine", "roller_mine", "gargantua", "hunter", "zombie",
+        "headcrab", "antlionguard", "helicopter"
+    }};
+    return std::any_of(tokens.begin(), tokens.end(), [&](const char* token) {
+        return name.find(token) != std::string::npos;
+    });
+}
+
+bool IsFriendlyClassName(const std::string& value) {
+    const std::string name = NormalizeClassName(value);
+    constexpr std::array<const char*, 5> tokens{{
+        "citizen", "rebel", "barney", "vortigaunt", "alyx"
+    }};
+    return std::any_of(tokens.begin(), tokens.end(), [&](const char* token) {
+        return name.find(token) != std::string::npos;
+    });
+}
+
+std::wstring ClassLabel(const std::string& value) {
+    const std::string name = NormalizeClassName(value);
+    if (name.find("scanner") != std::string::npos) return L"City Scanner";
+    if (name.find("manhack") != std::string::npos) return L"Manhack";
+    if (name.find("metropolice") != std::string::npos) return L"Metrocop";
+    if (name.find("antlionguard") != std::string::npos) return L"Antlion Guard";
+    if (name.find("antlion") != std::string::npos) return L"Antlion";
+    if (name.find("barnacle") != std::string::npos) return L"Barnacle";
+    if (name.find("gunship") != std::string::npos) return L"Combine Gunship";
+    if (name.find("rollermine") != std::string::npos || name.find("roller_mine") != std::string::npos) return L"Roller Mine";
+    if (name.find("strider") != std::string::npos) return L"Strider";
+    if (name.find("gargantua") != std::string::npos) return L"Gargantua";
+    if (name.find("combine") != std::string::npos) return L"Combine NPC";
+    std::string label = value;
+    if (label.rfind("C_", 0) == 0) label.erase(0, 2);
+    std::replace(label.begin(), label.end(), '_', ' ');
+    return std::wstring(label.begin(), label.end());
+}
+
+bool ValidateClientClassNode(HANDLE process, std::uintptr_t node) {
+    if (node < 0x10000) return false;
+    std::uintptr_t namePointer = 0;
+    std::uintptr_t table = 0;
+    if (!ReadPointer(process, node + 0x08, 4, namePointer) ||
+        !ReadPointer(process, node + 0x0C, 4, table)) return false;
+
+    std::string networkName;
+    if (!ReadRemoteString(process, namePointer, networkName, 96)) return false;
+    if (networkName.empty() || networkName.size() > 80) return false;
+    if (table < 0x10000) return false;
+
+    std::uintptr_t props = 0;
+    std::uintptr_t tableNamePointer = 0;
+    std::int32_t propCount = 0;
+    if (!ReadPointer(process, table, 4, props) ||
+        !ReadValue(process, table + 0x04, propCount) ||
+        !ReadPointer(process, table + 0x0C, 4, tableNamePointer)) return false;
+    if (propCount < 0 || propCount > 2048) return false;
+
+    std::string tableName;
+    if (!ReadRemoteString(process, tableNamePointer, tableName, 96)) return false;
+    return tableName.rfind("DT_", 0) == 0 && (propCount == 0 || props >= 0x10000);
+}
+
+bool FindClientInterfaceRegistry(HANDLE process, const ProcessState& state, const Config& config,
+    std::uintptr_t& registryAddress) {
+    std::uint32_t ntOffset = 0;
+    if (ReadValue(process, state.clientBase + 0x3C, ntOffset) && ntOffset < state.clientSize - 0x100) {
+        std::uint16_t optionalMagic = 0;
+        if (ReadValue(process, state.clientBase + ntOffset + 0x18, optionalMagic) && optionalMagic == 0x10B) {
+            std::uint32_t exportRva = 0;
+            if (ReadValue(process, state.clientBase + ntOffset + 0x18 + 0x60, exportRva) &&
+                exportRva != 0 && exportRva < state.clientSize) {
+                std::uint32_t nameCount = 0;
+                std::uint32_t functionsRva = 0;
+                std::uint32_t namesRva = 0;
+                std::uint32_t ordinalsRva = 0;
+                if (ReadValue(process, state.clientBase + exportRva + 0x18, nameCount) &&
+                    ReadValue(process, state.clientBase + exportRva + 0x1C, functionsRva) &&
+                    ReadValue(process, state.clientBase + exportRva + 0x20, namesRva) &&
+                    ReadValue(process, state.clientBase + exportRva + 0x24, ordinalsRva) &&
+                    nameCount <= 4096) {
+                    for (std::uint32_t index = 0; index < nameCount; ++index) {
+                        std::uint32_t nameRva = 0;
+                        std::uint16_t ordinal = 0;
+                        if (!ReadValue(process, state.clientBase + namesRva + index * 4, nameRva) ||
+                            !ReadValue(process, state.clientBase + ordinalsRva + index * 2, ordinal)) continue;
+                        std::string exportName;
+                        if (!ReadRemoteString(process, state.clientBase + nameRva, exportName, 96) ||
+                            exportName != "CreateInterface") continue;
+
+                        std::uint32_t functionRva = 0;
+                        if (!ReadValue(process, state.clientBase + functionsRva + ordinal * 4, functionRva) ||
+                            functionRva == 0 || functionRva >= state.clientSize) break;
+
+                        std::array<std::uint8_t, 96> code{};
+                        SIZE_T codeRead = 0;
+                        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(state.clientBase + functionRva),
+                            code.data(), code.size(), &codeRead)) break;
+
+                        for (std::size_t offset = 0; offset + 6 <= codeRead; ++offset) {
+                            if (code[offset] == 0x8B && code[offset + 1] == 0x3D) {
+                                std::uint32_t address = 0;
+                                std::memcpy(&address, code.data() + offset + 2, sizeof(address));
+                                if (IsModuleAddress(state, address, 4)) {
+                                    registryAddress = address;
+                                    return true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (config.clientInterfaceRegistryRva == 0) return false;
+    registryAddress = state.clientBase + config.clientInterfaceRegistryRva;
+    return IsModuleAddress(state, registryAddress, 4);
+}
+
+bool ResolveClientInterfaceObject(HANDLE process, const ProcessState& state,
+    std::uintptr_t registryAddress, std::uintptr_t& objectAddress) {
+    std::uintptr_t node = 0;
+    if (!ReadPointer(process, registryAddress, 4, node)) return false;
+
+    for (int index = 0; index < 512 && node >= 0x10000; ++index) {
+        std::uintptr_t factory = 0;
+        std::uintptr_t namePointer = 0;
+        std::uintptr_t next = 0;
+        if (!ReadPointer(process, node, 4, factory) ||
+            !ReadPointer(process, node + 0x04, 4, namePointer) ||
+            !ReadPointer(process, node + 0x08, 4, next)) return false;
+
+        std::string interfaceName;
+        if (ReadRemoteString(process, namePointer, interfaceName, 96) &&
+            interfaceName.rfind("VClient0", 0) == 0 &&
+            IsModuleAddress(state, factory)) {
+            std::array<std::uint8_t, 48> code{};
+            SIZE_T codeRead = 0;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(factory), code.data(),
+                code.size(), &codeRead)) {
+                for (std::size_t offset = 0; offset + 5 <= codeRead; ++offset) {
+                    if (code[offset] != 0xB8) continue;
+                    std::uint32_t instance = 0;
+                    std::memcpy(&instance, code.data() + offset + 1, sizeof(instance));
+                    const std::size_t end = std::min<std::size_t>(codeRead, offset + 16);
+                    const bool returns = std::find(code.begin() + static_cast<std::ptrdiff_t>(offset + 5),
+                        code.begin() + static_cast<std::ptrdiff_t>(end), 0xC3) !=
+                        code.begin() + static_cast<std::ptrdiff_t>(end);
+                    if (returns && IsModuleAddress(state, instance, 4)) {
+                        std::uintptr_t vtable = 0;
+                        std::uintptr_t getAllClasses = 0;
+                        if (ReadPointer(process, instance, 4, vtable) &&
+                            IsModuleAddress(state, vtable, 9 * 4) &&
+                            ReadPointer(process, vtable + 8 * 4, 4, getAllClasses) &&
+                            IsModuleAddress(state, getAllClasses)) {
+                            objectAddress = instance;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if (next == node) break;
+        node = next;
+    }
+
+    return false;
+}
+
+std::uintptr_t ReadClientClassHead(HANDLE process, const ProcessState& state,
+    const Config& config, std::uintptr_t interfaceObject) {
+    std::uintptr_t vtable = 0;
+    std::uintptr_t method = 0;
+    if (!ReadPointer(process, interfaceObject, 4, vtable) ||
+        !ReadPointer(process, vtable + 8 * 4, 4, method)) return 0;
+
+    std::array<std::uint8_t, 96> code{};
+    SIZE_T codeRead = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(method), code.data(),
+        code.size(), &codeRead)) return 0;
+
+    for (std::size_t offset = 0; offset + 5 <= codeRead; ++offset) {
+        std::size_t operandOffset = 0;
+        if (code[offset] == 0xA1) {
+            operandOffset = offset + 1;
+        } else if (code[offset] == 0x8B &&
+            (code[offset + 1] == 0x05 || code[offset + 1] == 0x0D || code[offset + 1] == 0x15)) {
+            operandOffset = offset + 2;
+        } else {
+            continue;
+        }
+
+        std::uint32_t globalAddress = 0;
+        std::memcpy(&globalAddress, code.data() + operandOffset, sizeof(globalAddress));
+        if (!IsModuleAddress(state, globalAddress, 4)) continue;
+
+        std::uintptr_t head = 0;
+        if (!ReadPointer(process, globalAddress, 4, head) || head < 0x10000) continue;
+        std::uintptr_t candidate = head;
+        for (int index = 0; index < 8 && candidate >= 0x10000; ++index) {
+            if (ValidateClientClassNode(process, candidate)) return head;
+            std::uintptr_t next = 0;
+            if (!ReadPointer(process, candidate + 0x10, 4, next) || next == candidate) break;
+            candidate = next;
+        }
+    }
+
+    return 0;
+}
+
+void StoreNetvar(NetvarOffsets& offsets, const std::string& name, std::uint32_t value) {
+    if (name == "m_iHealth" && offsets.health == 0) offsets.health = value;
+    else if (name == "m_iMaxHealth" && offsets.maxHealth == 0) offsets.maxHealth = value;
+    else if (name == "m_lifeState" && offsets.lifeState == 0) offsets.lifeState = value;
+    else if (name == "m_iTeamNum" && offsets.team == 0) offsets.team = value;
+    else if (name == "m_hActiveWeapon" && offsets.activeWeapon == 0) offsets.activeWeapon = value;
+    else if ((name == "m_ArmorValue" || name == "m_iArmor") && offsets.armor == 0) offsets.armor = value;
+}
+
+void CollectRecvProps(HANDLE process, std::uintptr_t table, std::uint32_t baseOffset,
+    NetvarOffsets& offsets, std::unordered_set<std::uintptr_t>& visited, int depth) {
+    if (table < 0x10000 || depth > 8 || !visited.insert(table).second) return;
+
+    std::uintptr_t props = 0;
+    std::int32_t propCount = 0;
+    if (!ReadPointer(process, table, 4, props) ||
+        !ReadValue(process, table + 0x04, propCount) ||
+        propCount < 0 || propCount > 2048 || (propCount > 0 && props < 0x10000)) return;
+
+    for (std::int32_t index = 0; index < propCount; ++index) {
+        const std::uintptr_t prop = props + static_cast<std::uintptr_t>(index) * 0x3C;
+        std::uintptr_t namePointer = 0;
+        std::uintptr_t childTable = 0;
+        std::int32_t localOffset = 0;
+        if (!ReadPointer(process, prop, 4, namePointer) ||
+            !ReadPointer(process, prop + 0x28, 4, childTable) ||
+            !ReadValue(process, prop + 0x2C, localOffset)) continue;
+
+        std::string name;
+        if (ReadRemoteString(process, namePointer, name, 96) &&
+            localOffset >= 0 && localOffset <= 0x10000) {
+            StoreNetvar(offsets, name, baseOffset + static_cast<std::uint32_t>(localOffset));
+        }
+
+        if (childTable >= 0x10000 && localOffset >= 0 && localOffset <= 0x10000) {
+            CollectRecvProps(process, childTable, baseOffset + static_cast<std::uint32_t>(localOffset),
+                offsets, visited, depth + 1);
+        }
+    }
+}
+
+std::unordered_map<std::string, ClientClassInfo> ReadClientClassMetadata(
+    HANDLE process, const ProcessState& state, const Config& config, ScanStats& stats) {
+    std::unordered_map<std::string, ClientClassInfo> result;
+    std::uintptr_t registry = 0;
+    std::uintptr_t interfaceObject = 0;
+    if (!FindClientInterfaceRegistry(process, state, config, registry) ||
+        !ResolveClientInterfaceObject(process, state, registry, interfaceObject)) return result;
+
+    const std::uintptr_t head = ReadClientClassHead(process, state, config, interfaceObject);
+    if (head < 0x10000) return result;
+
+    std::unordered_set<std::uintptr_t> visitedClasses;
+    std::uintptr_t current = head;
+    for (int index = 0; index < 1024 && current >= 0x10000; ++index) {
+        if (!visitedClasses.insert(current).second) break;
+        std::uintptr_t namePointer = 0;
+        std::uintptr_t table = 0;
+        std::uintptr_t next = 0;
+        if (!ReadPointer(process, current + 0x08, 4, namePointer) ||
+            !ReadPointer(process, current + 0x0C, 4, table) ||
+            !ReadPointer(process, current + 0x10, 4, next)) break;
+
+        std::string networkName;
+        if (ReadRemoteString(process, namePointer, networkName, 96) && table >= 0x10000) {
+            ClientClassInfo info;
+            info.networkName = networkName;
+            std::unordered_set<std::uintptr_t> visitedTables;
+            CollectRecvProps(process, table, 0, info.offsets, visitedTables, 0);
+            result[NormalizeClassName(networkName)] = std::move(info);
+            ++stats.clientClasses;
+        }
+
+        if (next == current) break;
+        current = next;
+    }
+
+    for (const auto& entry : result) {
+        if (entry.second.offsets.health != 0) ++stats.netvarHealth;
+        if (entry.second.offsets.armor != 0) ++stats.netvarArmor;
+    }
+    return result;
+}
+
+std::string ReadRttiClassName(HANDLE process, const ProcessState& state, std::uintptr_t vtable) {
+    if (vtable < state.clientBase + 4 || vtable >= state.clientBase + state.clientSize) return {};
+    std::uintptr_t locator = 0;
+    std::uintptr_t typeDescriptor = 0;
+    if (!ReadPointer(process, vtable - 4, 4, locator) ||
+        !IsModuleAddress(state, locator, 0x10) ||
+        !ReadPointer(process, locator + 0x0C, 4, typeDescriptor)) return {};
+
+    std::string decorated;
+    if (!ReadRemoteString(process, typeDescriptor + 8, decorated, 128)) return {};
+    return NormalizeClassName(decorated);
+}
+
 }
 
 HWND FindSynergyWindow(DWORD processId) {
