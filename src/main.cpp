@@ -3,6 +3,7 @@
 #include "overlay.hpp"
 #include "injector.hpp"
 #include "internal_api.hpp"
+#include "logging.hpp"
 
 #include <windows.h>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <memory>
 #include <array>
+#include <new>
 
 namespace {
 constexpr int ID_EXIT = 1004;
@@ -36,6 +38,7 @@ constexpr int ID_RENDER_MODE = 1012;
 constexpr int ID_INJECT_INTERNAL = 1013;
 constexpr int ID_UNLOAD_INTERNAL = 1014;
 constexpr int HOTKEY_ID = 2001;
+constexpr UINT WM_INJECT_FINISHED = WM_APP + 32;
 
 HWND g_mainWindow = nullptr;
 HWND g_gameStatus = nullptr;
@@ -63,6 +66,7 @@ bool g_internalMode = false;
 bool g_internalLoaded = false;
 bool g_internalReady = false;
 bool g_internalVisible = true;
+std::atomic_bool g_injecting{false};
 UINT g_hotkey = VK_F8;
 std::atomic_bool g_workerStop{true};
 std::atomic_bool g_workerPaused{false};
@@ -157,25 +161,15 @@ void WriteSpikeLog(const wchar_t* operation, double elapsedMs) {
     ULONGLONG previous = lastWrite.load(std::memory_order_relaxed);
     if (now - previous < 250 || !lastWrite.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
 
-    wchar_t message[320]{};
-    const int length = swprintf_s(message, L"%llu | %s | %.3f ms\r\n",
-        static_cast<unsigned long long>(now), operation, elapsedMs);
-    if (length <= 0) return;
-
-    char utf8[640]{};
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, message, length, utf8,
-        static_cast<int>(sizeof(utf8)), nullptr, nullptr);
-    if (bytes <= 0) return;
-
-    const std::wstring path = (std::filesystem::path(ExecutableDirectory()) / L"synergy_overlay.log").wstring();
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(file, utf8, static_cast<DWORD>(bytes), &written, nullptr);
-    CloseHandle(file);
+    const char* name = "unknown";
+    if (wcscmp(operation, L"window_update") == 0) name = "window_update";
+    else if (wcscmp(operation, L"full_scan") == 0) name = "full_scan";
+    else if (wcscmp(operation, L"matrix_read") == 0) name = "matrix_read";
+    else if (wcscmp(operation, L"npc_read") == 0) name = "npc_read";
+    else if (wcscmp(operation, L"projection") == 0) name = "projection";
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "SPIKE operation=%s duration_ms=%.3f", name, elapsedMs);
 }
-
 void PublishInternalSettings() {
     if (!g_internalSharedSettings) return;
     InterlockedExchange(&g_internalSharedSettings->maxDistance,
@@ -663,7 +657,8 @@ void UpdateInternalUi(bool pollModule) {
         (diagnostics.presentCalls != 0 || diagnostics.endSceneCalls != 0);
 
     const bool gameFound = g_process.handle && g_process.processId != 0;
-    if (g_injectButton) EnableWindow(g_injectButton, g_internalMode && gameFound && !g_internalLoaded);
+    if (g_injectButton) EnableWindow(g_injectButton,
+        g_internalMode && gameFound && !g_internalLoaded && !g_injecting.load(std::memory_order_acquire));
     if (g_unloadButton) EnableWindow(g_unloadButton, g_internalMode && gameFound && g_internalLoaded);
 
     if (g_internalStatus) {
@@ -762,18 +757,65 @@ void SelectRenderMode(int selection) {
     UpdateOverlay();
 }
 
+struct InjectTask {
+    HWND window = nullptr;
+    DWORD processId = 0;
+    std::wstring dllPath;
+};
+
+DWORD WINAPI InjectThreadProc(LPVOID parameter) {
+    std::unique_ptr<InjectTask> task(static_cast<InjectTask*>(parameter));
+    const bool started = InjectInternal(task->processId, task->dllPath);
+    const bool loaded = IsInternalLoaded(task->processId);
+    PostMessageW(task->window, WM_INJECT_FINISHED, started ? 1 : 0, loaded ? 1 : 0);
+    return 0;
+}
+
 void InjectInternalModule() {
-    if (!g_internalMode || !g_process.processId || g_internalDllPath.empty()) return;
-    if (!std::filesystem::exists(g_internalDllPath)) {
-        SetWindowTextW(g_internalStatus, L"SynergyInternal.dll was not found beside the executable");
+    if (!g_internalMode) return;
+    if (g_injecting.exchange(true, std::memory_order_acq_rel)) return;
+    if (!g_process.processId) {
+        g_injecting.store(false, std::memory_order_release);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Inject rejected: Synergy process is not attached");
+        if (g_internalStatus) SetWindowTextW(g_internalStatus,
+            L"Synergy process is not attached; see SynergyOverlay.log");
         return;
     }
-    g_internalReady = InjectInternal(g_process.processId, g_internalDllPath);
-    g_internalLoaded = IsInternalLoaded(g_process.processId);
-    UpdateInternalUi(false);
-    if (g_internalLoaded && !g_internalReady && g_internalStatus) {
-        SetWindowTextW(g_internalStatus, L"Internal module loaded, but D3D9 hook is not ready");
+    if (g_internalDllPath.empty() || !std::filesystem::exists(g_internalDllPath)) {
+        g_injecting.store(false, std::memory_order_release);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Inject rejected: SynergyInternal.dll is missing path=%ls", g_internalDllPath.c_str());
+        if (g_internalStatus) SetWindowTextW(g_internalStatus,
+            L"SynergyInternal.dll was not found beside the executable");
+        return;
     }
+
+    auto* task = new (std::nothrow) InjectTask{g_mainWindow, g_process.processId, g_internalDllPath};
+    if (!task) {
+        g_injecting.store(false, std::memory_order_release);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Inject failed: worker context allocation failed");
+        return;
+    }
+
+    EnableWindow(g_injectButton, FALSE);
+    if (g_internalStatus) SetWindowTextW(g_internalStatus, L"Injecting Internal module...");
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "Inject queued pid=%lu dll=%ls", task->processId, task->dllPath.c_str());
+    HANDLE thread = CreateThread(nullptr, 0, InjectThreadProc, task, 0, nullptr);
+    if (!thread) {
+        const DWORD error = GetLastError();
+        delete task;
+        g_injecting.store(false, std::memory_order_release);
+        EnableWindow(g_injectButton, TRUE);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "CreateThread inject worker failed error=%lu", error);
+        if (g_internalStatus) SetWindowTextW(g_internalStatus,
+            L"Unable to start inject worker; see SynergyOverlay.log");
+        return;
+    }
+    CloseHandle(thread);
 }
 
 void UnloadInternalModule() {
@@ -953,6 +995,21 @@ void CreateControls(HWND window) {
 }
 
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INJECT_FINISHED) {
+        g_injecting.store(false, std::memory_order_release);
+        g_internalReady = false;
+        g_internalLoaded = lParam != 0;
+        UpdateInternalUi(false);
+        if (!g_internalLoaded && g_internalStatus) {
+            SetWindowTextW(g_internalStatus, L"Injection failed or timed out; see SynergyOverlay.log");
+        } else if (wParam == 0 && g_internalStatus) {
+            SetWindowTextW(g_internalStatus, L"Internal module loaded, but startup failed; see SynergyInternal.log");
+        } else if (g_internalLoaded && g_internalStatus) {
+            SetWindowTextW(g_internalStatus, L"Internal started; waiting for D3D callbacks. See SynergyInternal.log");
+        }
+        return 0;
+    }
+
     if (message == WM_CREATE) {
         CreateControls(window);
         RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, g_hotkey);
@@ -1012,7 +1069,8 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
     if (message == WM_DESTROY) {
         KillTimer(window, ID_TIMER);
         UnregisterHotKey(window, HOTKEY_ID);
-        if (g_internalLoaded && g_process.processId) UnloadInternalModule();
+        if (g_internalLoaded && g_process.processId &&
+            !g_injecting.load(std::memory_order_acquire)) UnloadInternalModule();
         StopWorker();
         StopRenderThread();
         CloseProcess(g_process);
@@ -1028,6 +1086,9 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "SynergyOverlay 0.3.2 starting injector_bits=%u",
+        static_cast<unsigned int>(sizeof(void*) * 8));
     timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
     g_offsetsReady = LoadConfig(g_configPath, g_config) && OffsetsConfigured(g_config);
@@ -1060,6 +1121,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     SetOverlayStatus();
     UpdateInternalUi(false);
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "Menu initialized config_loaded=%u internal_dll=%ls",
+        g_offsetsReady ? 1u : 0u, g_internalDllPath.c_str());
 
     if (!g_offsetsReady) {
         SetWindowTextW(g_offsetStatus, L"config.json is missing or invalid");
@@ -1075,5 +1139,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     timeEndPeriod(1);
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "SynergyOverlay exiting code=%ld", static_cast<long>(message.wParam));
     return static_cast<int>(message.wParam);
 }

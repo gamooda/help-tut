@@ -1,4 +1,4 @@
-# SynergyOverlay 0.3.1
+# SynergyOverlay 0.3.2
 
 SynergyOverlay is a Win32/x86 application for local/co-op Synergy PvE. One `SynergyOverlay.exe` contains the menu, external read-only process reader and explicit LoadLibrary loader. `SynergyInternal.dll` is an optional x86 rendering module shipped beside the executable.
 
@@ -55,3 +55,18 @@ External rendering and memory reading pause while the game is minimized or anoth
 - No stealth, anti-cheat/VAC bypass, kernel drivers, network features or server cvar commands.
 - Internal mode is an educational comparison of rendering smoothness against External mode, not a multiplayer advantage feature.
 - CI verifies x86 build, executable startup, menu mode switching, DLL exports and ZIP contents. It does not launch Synergy or validate runtime D3D callback counts; those must be checked in a local PvE session.
+
+
+## Diagnostic logs
+
+Log files are created automatically after the application or DLL starts. They do not need to be included in the ZIP.
+
+- \`SynergyOverlay.log\` is written beside \`SynergyOverlay.exe\`. It records menu startup, process detection, DLL injection stages, API results, remote-thread IDs, exit codes and timeouts.
+- \`SynergyInternal.log\` is written beside \`SynergyInternal.dll\`. It records DLL startup, loaded module bases and sizes, configuration offsets, ClientClass/RecvTable scan results, hook addresses and protection changes, the first ten rendering callbacks, matrix state changes and unload.
+- \`SynergyInternal_crash.log\` is created for an unhandled exception. It contains the exception code/name, fault address, module/base/RVA, x86 registers and the last 50 lines from \`SynergyInternal.log\`.
+
+If writing beside the executable or DLL is denied, the log writer falls back to \`%TEMP%\`. After a game crash, send all three logs. If the crash log was not created, send the two regular logs anyway.
+
+The injection runs on a worker thread so the menu remains responsive. Each remote-thread wait has an eight-second timeout. If the remote \`LoadLibraryW\` thread times out, the path allocation is intentionally retained in the target process to avoid freeing memory while the loader may still be reading it.
+
+The DLL entry point only stores its module handle and disables thread notifications. Initialization starts through the exported \`SynergyInternalStart\` function after \`LoadLibraryW\` returns. The startup path no longer creates a temporary D3D device. Actual device callbacks are only reported after the game's D3D9 device calls the intercepted factory.

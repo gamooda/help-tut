@@ -1,5 +1,6 @@
 LIBRARY SynergyInternal
 EXPORTS
+    SynergyInternalStart=_SynergyInternalStart@4
     SynergyInternalStop=_SynergyInternalStop@4
     SynergyInternalReady=_SynergyInternalReady@4
     SynergyInternalGetDiagnostics=_SynergyInternalGetDiagnostics@4

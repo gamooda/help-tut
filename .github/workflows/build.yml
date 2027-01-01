@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-v0.3.1-${{ github.ref }}
+  group: ${{ github.workflow }}-v0.3.2-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -84,6 +84,20 @@ jobs:
             Start-Sleep -Milliseconds 250
             $process.Refresh()
             if ($process.MainWindowTitle -ne "SynergyOverlay | External") { throw "External mode selection did not work." }
+            [void][Win32Smoke]::SendMessage($combo, 0x014E, [IntPtr]1, [IntPtr]::Zero)
+            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr](0x00010000 -bor 1012), $combo)
+            Start-Sleep -Milliseconds 200
+            $injectButton = [Win32Smoke]::GetDlgItem($process.MainWindowHandle, 1013)
+            if ($injectButton -eq [IntPtr]::Zero) { throw "Inject button was not created." }
+            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr]1013, $injectButton)
+            Start-Sleep -Milliseconds 300
+            $process.Refresh()
+            if ($process.HasExited) { throw "Menu crashed after no-game Inject." }
+            $logPath = Join-Path (Resolve-Path "build/Release").Path "SynergyOverlay.log"
+            if (-not (Test-Path $logPath)) { throw "SynergyOverlay.log was not created." }
+            if (-not (Get-Content $logPath -Raw).Contains("Inject rejected: Synergy process is not attached")) {
+              throw "No-game Inject failure was not logged."
+            }
           } finally {
             if (-not $process.HasExited) {
               $null = $process.CloseMainWindow()
@@ -159,7 +173,7 @@ jobs:
             }
           }
           $exports = Get-PeExportNames "build/Release/SynergyInternal.dll"
-          foreach ($symbol in @("SynergyInternalStop", "SynergyInternalReady", "SynergyInternalGetDiagnostics")) {
+          foreach ($symbol in @("SynergyInternalStart", "SynergyInternalStop", "SynergyInternalReady", "SynergyInternalGetDiagnostics")) {
             if ($exports -notcontains $symbol) { throw "Missing Internal export: $symbol" }
           }
           $sources = Get-ChildItem "src" -Filter "*.cpp" -Recurse
@@ -201,7 +215,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish SynergyOverlay 0.3.1
+      - name: Publish SynergyOverlay 0.3.2
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
@@ -210,15 +224,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
           if ($LASTEXITCODE -ne 0) { throw "Unable to list releases" }
-          if ($releases -contains "v0.3.1") {
-            gh release upload v0.3.1 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
+          if ($releases -contains "v0.3.2") {
+            gh release upload v0.3.2 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create v0.3.1 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.1" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
+            gh release create v0.3.2 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.2" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
           }
           if ($LASTEXITCODE -ne 0) { throw "Release publish failed" }
 
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.1'
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.2'
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
@@ -228,7 +242,7 @@ jobs:
             build/Release/SynergyInternal.dll
           generate_release_notes: false
           body: |
-            SynergyOverlay 0.3.1 Win32/x86.
+            SynergyOverlay 0.3.2 Win32/x86.
             One x86 executable provides External and Internal modes. The x86 D3D9/D3D9Ex module is shipped beside it.
             Intended only for local/co-op PvE Synergy. Not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functionality.
           make_latest: true

@@ -2,6 +2,7 @@
 #include "process.hpp"
 #include "overlay.hpp"
 #include "internal_api.hpp"
+#include "logging.hpp"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -54,6 +55,9 @@ struct ImportPatch {
 HINSTANCE g_module = nullptr;
 HMODULE g_d3d9Module = nullptr;
 std::atomic_bool g_stop{false};
+std::atomic_bool g_startRequested{false};
+std::atomic_bool g_crashFilterInstalled{false};
+LPTOP_LEVEL_EXCEPTION_FILTER g_previousExceptionFilter = nullptr;
 std::atomic_bool g_visible{true};
 std::atomic_bool g_ready{false};
 std::atomic_bool g_hookInstalled{false};
@@ -103,6 +107,138 @@ ResetFunction g_originalReset = nullptr;
 ResetExFunction g_originalResetEx = nullptr;
 InternalDiagnostics g_diagnostics{};
 
+
+
+const char* ExceptionName(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION: return "EXCEPTION_ACCESS_VIOLATION";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "EXCEPTION_ARRAY_BOUNDS_EXCEEDED";
+        case EXCEPTION_BREAKPOINT: return "EXCEPTION_BREAKPOINT";
+        case EXCEPTION_DATATYPE_MISALIGNMENT: return "EXCEPTION_DATATYPE_MISALIGNMENT";
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO: return "EXCEPTION_FLT_DIVIDE_BY_ZERO";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "EXCEPTION_ILLEGAL_INSTRUCTION";
+        case EXCEPTION_IN_PAGE_ERROR: return "EXCEPTION_IN_PAGE_ERROR";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "EXCEPTION_INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_STACK_OVERFLOW: return "EXCEPTION_STACK_OVERFLOW";
+        default: return "UNKNOWN_EXCEPTION";
+    }
+}
+
+bool GetImageRange(HMODULE module, std::uintptr_t& base, std::uint32_t& size) {
+    if (!module) return false;
+    MEMORY_BASIC_INFORMATION memory{};
+    if (!VirtualQuery(module, &memory, sizeof(memory)) || memory.State != MEM_COMMIT) return false;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(reinterpret_cast<std::uint8_t*>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
+    base = reinterpret_cast<std::uintptr_t>(module);
+    size = nt->OptionalHeader.SizeOfImage;
+    return size != 0;
+}
+
+LONG WINAPI InternalExceptionFilter(EXCEPTION_POINTERS* pointers) {
+    const DWORD code = pointers && pointers->ExceptionRecord ? pointers->ExceptionRecord->ExceptionCode : 0;
+    const std::uintptr_t address = pointers && pointers->ExceptionRecord ?
+        reinterpret_cast<std::uintptr_t>(pointers->ExceptionRecord->ExceptionAddress) : 0;
+    const struct ModuleItem {
+        const char* name;
+        HMODULE handle;
+    } modules[] = {
+        {"SynergyInternal.dll", g_module},
+        {"d3d9.dll", GetModuleHandleW(L"d3d9.dll")},
+        {"client.dll", GetModuleHandleW(L"client.dll")},
+        {"engine.dll", GetModuleHandleW(L"engine.dll")}
+    };
+
+    const char* moduleName = "unknown";
+    std::uintptr_t moduleBase = 0;
+    std::uint32_t moduleSize = 0;
+    for (const auto& item : modules) {
+        std::uintptr_t base = 0;
+        std::uint32_t size = 0;
+        if (GetImageRange(item.handle, base, size) && address >= base && address < base + size) {
+            moduleName = item.name;
+            moduleBase = base;
+            moduleSize = size;
+            break;
+        }
+    }
+
+    char details[2200]{};
+    const unsigned long rva = moduleBase ? static_cast<unsigned long>(address - moduleBase) : 0;
+#ifdef _M_IX86
+    const CONTEXT* context = pointers ? pointers->ContextRecord : nullptr;
+    if (context) {
+        _snprintf_s(details, sizeof(details), _TRUNCATE,
+            "UNHANDLED %s code=0x%08lX address=0x%08lX module=%s base=0x%08lX size=0x%08lX RVA=0x%08lX EIP=0x%08lX ESP=0x%08lX EBP=0x%08lX EAX=0x%08lX EBX=0x%08lX ECX=0x%08lX EDX=0x%08lX ESI=0x%08lX EDI=0x%08lX EFLAGS=0x%08lX",
+            ExceptionName(code), code, static_cast<unsigned long>(address), moduleName,
+            static_cast<unsigned long>(moduleBase), static_cast<unsigned long>(moduleSize), rva,
+            context->Eip, context->Esp, context->Ebp, context->Eax, context->Ebx,
+            context->Ecx, context->Edx, context->Esi, context->Edi, context->EFlags);
+    } else
+#endif
+    {
+        _snprintf_s(details, sizeof(details), _TRUNCATE,
+            "UNHANDLED %s code=0x%08lX address=0x%08lX module=%s base=0x%08lX size=0x%08lX RVA=0x%08lX",
+            ExceptionName(code), code, static_cast<unsigned long>(address), moduleName,
+            static_cast<unsigned long>(moduleBase), static_cast<unsigned long>(moduleSize), rva);
+    }
+
+    if (pointers && pointers->ExceptionRecord && code == EXCEPTION_ACCESS_VIOLATION &&
+        pointers->ExceptionRecord->NumberParameters >= 2) {
+        const ULONG_PTR operation = pointers->ExceptionRecord->ExceptionInformation[0];
+        const ULONG_PTR target = pointers->ExceptionRecord->ExceptionInformation[1];
+        const std::size_t length = std::strlen(details);
+        _snprintf_s(details + length, sizeof(details) - length, _TRUNCATE,
+            " access=%s target=0x%08lX",
+            operation == 0 ? "read" : operation == 1 ? "write" : "execute",
+            static_cast<unsigned long>(target));
+    }
+
+    synergylog::WriteCrash(g_module, details);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void InstallExceptionFilter() {
+    bool expected = false;
+    if (!g_crashFilterInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+    g_previousExceptionFilter = SetUnhandledExceptionFilter(InternalExceptionFilter);
+    synergylog::Write(g_module, L"SynergyInternal.log", "Unhandled exception filter installed");
+}
+
+void RemoveExceptionFilter() {
+    if (!g_crashFilterInstalled.exchange(false, std::memory_order_acq_rel)) return;
+    const LPTOP_LEVEL_EXCEPTION_FILTER current = SetUnhandledExceptionFilter(g_previousExceptionFilter);
+    if (current != InternalExceptionFilter) SetUnhandledExceptionFilter(current);
+    synergylog::Write(g_module, L"SynergyInternal.log", "Unhandled exception filter restored");
+}
+
+void LogTargetModules() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        synergylog::Write(g_module, L"SynergyInternal.log", "Module snapshot failed error=%lu", GetLastError());
+        return;
+    }
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szModule, L"client.dll") == 0 ||
+                _wcsicmp(entry.szModule, L"engine.dll") == 0 ||
+                _wcsicmp(entry.szModule, L"d3d9.dll") == 0) {
+                char name[64]{};
+                WideCharToMultiByte(CP_UTF8, 0, entry.szModule, -1, name,
+                    static_cast<int>(sizeof(name)), nullptr, nullptr);
+                synergylog::Write(g_module, L"SynergyInternal.log",
+                    "module=%s base=0x%08lX size=0x%08lX", name,
+                    static_cast<unsigned long>(reinterpret_cast<std::uintptr_t>(entry.modBaseAddr)),
+                    static_cast<unsigned long>(entry.modBaseSize));
+            }
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+}
 
 std::wstring ModuleDirectory() {
     std::wstring path(32768, L'\0');
@@ -296,8 +432,45 @@ HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9*);
 HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 HRESULT STDMETHODCALLTYPE HookResetEx(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 
+bool IsReadableAddress(const void* address, std::size_t size) {
+    if (!address || size == 0) return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const auto begin = reinterpret_cast<std::uintptr_t>(address);
+    const auto end = begin + size;
+    const auto regionBegin = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+    const auto regionEnd = regionBegin + info.RegionSize;
+    return end >= begin && begin >= regionBegin && end <= regionEnd;
+}
+
+bool IsExecutableAddress(const void* address) {
+    if (!IsReadableAddress(address, 1)) return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(address, &info, sizeof(info))) return false;
+    const DWORD protection = info.Protect & 0xFF;
+    return protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool IsInsideD3D9(const void* address) {
+    std::uintptr_t base = 0;
+    std::uint32_t size = 0;
+    if (!GetImageRange(g_d3d9Module, base, size)) return false;
+    const auto value = reinterpret_cast<std::uintptr_t>(address);
+    return value >= base && value < base + size;
+}
+
 bool PatchSlot(void** slot, void* replacement, void** original, std::vector<ImportPatch>& collection) {
-    if (!slot || !replacement) return false;
+    if (!slot || !replacement || (reinterpret_cast<std::uintptr_t>(slot) % alignof(void*)) != 0 ||
+        !IsReadableAddress(slot, sizeof(void*)) || !IsExecutableAddress(replacement)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "hook rejected slot=%p replacement=%p readable=%u replacement_executable=%u",
+            slot, replacement, IsReadableAddress(slot, sizeof(void*)) ? 1u : 0u,
+            IsExecutableAddress(replacement) ? 1u : 0u);
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(g_patchMutex);
     const auto existing = std::find_if(collection.begin(), collection.end(),
         [&](const ImportPatch& item) { return item.slot == slot; });
@@ -305,58 +478,109 @@ bool PatchSlot(void** slot, void* replacement, void** original, std::vector<Impo
 
     void* current = *slot;
     if (current == replacement) return true;
+    if (!IsExecutableAddress(current)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "hook rejected non-executable original slot=%p value=%p", slot, current);
+        return false;
+    }
+
     DWORD previousProtection = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) return false;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "VirtualProtect failed slot=%p size=%u error=%lu", slot,
+            static_cast<unsigned int>(sizeof(void*)), GetLastError());
+        return false;
+    }
+
+    try {
+        collection.push_back({slot, current, replacement});
+    } catch (...) {
+        DWORD ignored = 0;
+        VirtualProtect(slot, sizeof(void*), previousProtection, &ignored);
+        synergylog::Write(g_module, L"SynergyInternal.log", "Hook tracking allocation failed slot=%p", slot);
+        return false;
+    }
+
     if (original && !*original) *original = current;
     InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), replacement);
     DWORD ignored = 0;
-    VirtualProtect(slot, sizeof(void*), previousProtection, &ignored);
-    collection.push_back({slot, current, replacement});
-    return true;
+    const BOOL restored = VirtualProtect(slot, sizeof(void*), previousProtection, &ignored);
+    const DWORD restoreError = restored ? ERROR_SUCCESS : GetLastError();
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "hook installed slot=%p old=%p new=%p old_protect=0x%08lX protection_restored=%u error=%lu",
+        slot, current, replacement, previousProtection, restored ? 1u : 0u, restoreError);
+    return restored != FALSE;
 }
 
 bool PatchVtable(void* object, std::size_t index, void* replacement, void** original) {
-    if (!object) return false;
+    if (!IsReadableAddress(object, sizeof(void*))) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "vtable object invalid object=%p index=%llu", object, static_cast<unsigned long long>(index));
+        return false;
+    }
     void** table = *reinterpret_cast<void***>(object);
-    if (!table) return false;
+    if (!table || !IsInsideD3D9(table) ||
+        !IsReadableAddress(&table[index], sizeof(void*))) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "vtable rejected object=%p table=%p index=%llu in_d3d9=%u",
+            object, table, static_cast<unsigned long long>(index), IsInsideD3D9(table) ? 1u : 0u);
+        return false;
+    }
+    if (!IsExecutableAddress(table[index])) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "vtable slot not executable table=%p index=%llu value=%p",
+            table, static_cast<unsigned long long>(index), table[index]);
+        return false;
+    }
     return PatchSlot(&table[index], replacement, original, g_vtablePatches);
 }
 
 bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
     if (!device) return false;
-    const bool presentHooked = PatchVtable(device, 17, reinterpret_cast<void*>(&HookPresent),
+    const bool present = PatchVtable(device, 17, reinterpret_cast<void*>(&HookPresent),
         reinterpret_cast<void**>(&g_originalPresent));
-    const bool endSceneHooked = PatchVtable(device, 42, reinterpret_cast<void*>(&HookEndScene),
+    const bool endScene = PatchVtable(device, 42, reinterpret_cast<void*>(&HookEndScene),
         reinterpret_cast<void**>(&g_originalEndScene));
-    PatchVtable(device, 16, reinterpret_cast<void*>(&HookReset),
+    const bool reset = PatchVtable(device, 16, reinterpret_cast<void*>(&HookReset),
         reinterpret_cast<void**>(&g_originalReset));
-    bool presentExHooked = false;
+    bool presentEx = false;
+    bool resetEx = false;
     if (isEx) {
-        presentExHooked = PatchVtable(device, 121, reinterpret_cast<void*>(&HookPresentEx),
+        presentEx = PatchVtable(device, 121, reinterpret_cast<void*>(&HookPresentEx),
             reinterpret_cast<void**>(&g_originalPresentEx));
-        PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
+        resetEx = PatchVtable(device, 132, reinterpret_cast<void*>(&HookResetEx),
             reinterpret_cast<void**>(&g_originalResetEx));
     }
-    const bool installed = presentHooked || endSceneHooked || presentExHooked;
+    const bool installed = present || endScene || presentEx;
     if (installed) g_hookInstalled.store(true, std::memory_order_release);
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "device=%p ex=%u Present=%u EndScene=%u Reset=%u PresentEx=%u ResetEx=%u",
+        device, isEx ? 1u : 0u, present ? 1u : 0u, endScene ? 1u : 0u,
+        reset ? 1u : 0u, presentEx ? 1u : 0u, resetEx ? 1u : 0u);
     return installed;
 }
 
 bool PatchFactory(IDirect3D9* d3d, bool isEx) {
     if (!d3d) return false;
-    const bool deviceHook = PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
+    const bool createDevice = PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
         reinterpret_cast<void**>(&g_originalCreateDevice));
-    bool deviceExHook = false;
+    bool createDeviceEx = false;
     if (isEx) {
-        deviceExHook = PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
+        createDeviceEx = PatchVtable(d3d, 20, reinterpret_cast<void*>(&HookCreateDeviceEx),
             reinterpret_cast<void**>(&g_originalCreateDeviceEx));
     }
-    return deviceHook || deviceExHook;
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "factory=%p ex=%u CreateDevice=%u CreateDeviceEx=%u",
+        d3d, isEx ? 1u : 0u, createDevice ? 1u : 0u, createDeviceEx ? 1u : 0u);
+    return createDevice || createDeviceEx;
 }
 
 IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
     g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
+    static std::atomic<unsigned long> calls{0};
+    const unsigned long call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call <= 5) synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 callback #%lu", call);
     const Create9Function original = g_originalCreate9;
     IDirect3D9* result = original ? original(sdkVersion) : nullptr;
     if (result && !g_stop.load(std::memory_order_acquire)) PatchFactory(result, false);
@@ -368,7 +592,9 @@ IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
 HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
     g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
-    g_d3d9ExDetected.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long factoryCall = g_d3d9ExDetected.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (factoryCall <= 5) synergylog::Write(g_module, L"SynergyInternal.log",
+        "Direct3DCreate9Ex callback #%lu", factoryCall);
     const Create9ExFunction original = g_originalCreate9Ex;
     const HRESULT status = original ? original(sdkVersion, result) : D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire)) PatchFactory(*result, true);
@@ -386,7 +612,8 @@ HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEV
     const HRESULT status = original ?
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, device) : D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
-        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
+        synergylog::Write(g_module, L"SynergyInternal.log", "CreateDevice callback #%lu device=%p", count, *device);
         if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, false);
     }
     LeaveHook();
@@ -405,7 +632,8 @@ HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, fullscreenMode, device) :
         D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
-        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
+        synergylog::Write(g_module, L"SynergyInternal.log", "CreateDeviceEx callback #%lu device=%p", count, *device);
         if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, true);
     }
     LeaveHook();
@@ -425,7 +653,11 @@ bool RenderAtPresent(IDirect3DDevice9* device) {
 
 HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
     EnterHook();
-    g_endSceneCalls.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long callIndex = g_endSceneCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
+        "EndScene callback #%lu device=%p matrix_valid=%u entities=%lu",
+        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) &&
         !g_endSceneObserved.exchange(true, std::memory_order_acq_rel)) {
         g_frameRendered.store(RenderFrame(device), std::memory_order_release);
@@ -439,7 +671,11 @@ HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
 HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* source,
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion) {
     EnterHook();
-    g_presentCalls.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
+        "Present callback #%lu device=%p matrix_valid=%u entities=%lu",
+        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
     }
@@ -460,7 +696,11 @@ HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex* device, const RECT* 
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
     EnterHook();
     g_d3d9ExDetected.store(1, std::memory_order_release);
-    g_presentCalls.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
+        "PresentEx callback #%lu device=%p matrix_valid=%u entities=%lu",
+        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
     }
@@ -500,32 +740,47 @@ HRESULT STDMETHODCALLTYPE HookResetEx(IDirect3DDevice9Ex* device, D3DPRESENT_PAR
 }
 
 bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
+    if (!module || moduleSize < sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS32)) return false;
     auto* base = reinterpret_cast<std::uint8_t*>(module);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    if (dos->e_lfanew <= 0 || static_cast<DWORD>(dos->e_lfanew) > moduleSize - sizeof(IMAGE_NT_HEADERS32)) return false;
+    if (!IsReadableAddress(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew <= 0 || static_cast<std::uint32_t>(dos->e_lfanew) > moduleSize - sizeof(IMAGE_NT_HEADERS32)) return false;
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
+    if (!IsReadableAddress(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
     const auto directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!directory.VirtualAddress || directory.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
-        directory.VirtualAddress > moduleSize || directory.Size > moduleSize - directory.VirtualAddress) return false;
+        directory.VirtualAddress >= moduleSize || directory.Size > moduleSize - directory.VirtualAddress) return false;
 
     bool found = false;
-    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress);
+    auto* descriptors = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress);
     const std::size_t descriptorCount = directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
-    for (std::size_t index = 0; index < descriptorCount && descriptor[index].Name != 0; ++index) {
-        if (descriptor[index].Name >= moduleSize) continue;
-        const char* importedModule = reinterpret_cast<const char*>(base + descriptor[index].Name);
-        if (_stricmp(importedModule, "d3d9.dll") != 0) continue;
-        if (!descriptor[index].OriginalFirstThunk || !descriptor[index].FirstThunk) continue;
-        auto* names = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor[index].OriginalFirstThunk);
-        auto* addresses = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor[index].FirstThunk);
-        for (std::size_t thunkIndex = 0; names[thunkIndex].u1.AddressOfData != 0; ++thunkIndex) {
-            if (IMAGE_SNAP_BY_ORDINAL32(names[thunkIndex].u1.Ordinal)) continue;
-            const DWORD nameRva = names[thunkIndex].u1.AddressOfData;
-            if (nameRva >= moduleSize) continue;
+    for (std::size_t index = 0; index < descriptorCount; ++index) {
+        auto* descriptor = &descriptors[index];
+        if (!IsReadableAddress(descriptor, sizeof(*descriptor)) || descriptor->Name == 0) break;
+        if (descriptor->Name >= moduleSize ||
+            !std::memchr(base + descriptor->Name, 0, moduleSize - descriptor->Name)) continue;
+        const char* importedModule = reinterpret_cast<const char*>(base + descriptor->Name);
+        if (_stricmp(importedModule, "d3d9.dll") != 0 ||
+            descriptor->OriginalFirstThunk == 0 || descriptor->FirstThunk == 0 ||
+            descriptor->OriginalFirstThunk >= moduleSize || descriptor->FirstThunk >= moduleSize) continue;
+
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor->OriginalFirstThunk);
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + descriptor->FirstThunk);
+        const std::size_t namesCount = (moduleSize - descriptor->OriginalFirstThunk) / sizeof(IMAGE_THUNK_DATA32);
+        const std::size_t slotsCount = (moduleSize - descriptor->FirstThunk) / sizeof(IMAGE_THUNK_DATA32);
+        const std::size_t thunkCount = std::min(namesCount, slotsCount);
+        for (std::size_t thunk = 0; thunk < thunkCount; ++thunk) {
+            if (!IsReadableAddress(&names[thunk], sizeof(IMAGE_THUNK_DATA32)) ||
+                !IsReadableAddress(&slots[thunk], sizeof(IMAGE_THUNK_DATA32)) ||
+                names[thunk].u1.AddressOfData == 0) break;
+            if (IMAGE_SNAP_BY_ORDINAL32(names[thunk].u1.Ordinal)) continue;
+            const DWORD nameRva = names[thunk].u1.AddressOfData;
+            if (nameRva >= moduleSize || moduleSize - nameRva < sizeof(WORD) + 1) continue;
             auto* importName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameRva);
+            if (!IsReadableAddress(importName, sizeof(WORD) + 1)) continue;
             const char* name = reinterpret_cast<const char*>(importName->Name);
+            if (!std::memchr(name, 0, moduleSize - nameRva - sizeof(WORD))) continue;
             void* replacement = nullptr;
             void** original = nullptr;
             if (std::strcmp(name, "Direct3DCreate9") == 0) {
@@ -536,121 +791,99 @@ bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
                 original = reinterpret_cast<void**>(&g_originalCreate9Ex);
             }
             if (!replacement) continue;
-            auto* slot = reinterpret_cast<void**>(&addresses[thunkIndex].u1.Function);
-            if (PatchSlot(slot, replacement, original, g_importPatches)) found = true;
+            auto** slot = reinterpret_cast<void**>(&slots[thunk].u1.Function);
+            if (PatchSlot(slot, replacement, original, g_importPatches)) {
+                found = true;
+                synergylog::Write(g_module, L"SynergyInternal.log",
+                    "IAT hook module=%p function=%s slot=%p", module, name, slot);
+            }
         }
     }
     return found;
 }
 
-bool ProbeExistingDevice(IDirect3D9* d3d, HWND window, bool isEx) {
-    if (!d3d) return false;
-    D3DPRESENT_PARAMETERS parameters{};
-    parameters.Windowed = TRUE;
-    parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    parameters.hDeviceWindow = window;
-    parameters.BackBufferFormat = D3DFMT_UNKNOWN;
-    parameters.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-
-    IDirect3DDevice9* device = nullptr;
-    HRESULT created = D3DERR_NOTAVAILABLE;
-    if (isEx && g_originalCreateDeviceEx) {
-        IDirect3DDevice9Ex* deviceEx = nullptr;
-        created = g_originalCreateDeviceEx(static_cast<IDirect3D9Ex*>(d3d),
-            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
-            &parameters, nullptr, &deviceEx);
-        if (SUCCEEDED(created) && deviceEx) {
-            device = deviceEx;
-            const bool hooked = PatchDevice(device, true);
-            device->Release();
-            return hooked;
-        }
-    }
-
-    if (g_originalCreateDevice) {
-        created = g_originalCreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
-            window, D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
-            &parameters, &device);
-    }
-    if (FAILED(created) && g_originalCreateDevice) {
-        created = g_originalCreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_REF,
-            window, D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
-            &parameters, &device);
-    }
-    if (SUCCEEDED(created) && device) {
-        const bool hooked = PatchDevice(device, isEx);
-        device->Release();
-        return hooked;
-    }
-    return false;
+bool IsTargetImportModule(const wchar_t* name) {
+    return _wcsicmp(name, L"synergy.exe") == 0 ||
+        _wcsicmp(name, L"engine.dll") == 0 ||
+        _wcsicmp(name, L"client.dll") == 0 ||
+        _wcsicmp(name, L"shaderapidx9.dll") == 0 ||
+        _wcsicmp(name, L"materialsystem.dll") == 0;
 }
 
 bool InstallFactoryHooks() {
     g_d3d9Module = LoadLibraryW(L"d3d9.dll");
     if (!g_d3d9Module) {
         g_lastError.store(1, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log", "LoadLibraryW d3d9.dll failed error=%lu", GetLastError());
         return false;
     }
 
+    std::uintptr_t d3dBase = 0;
+    std::uint32_t d3dSize = 0;
+    GetImageRange(g_d3d9Module, d3dBase, d3dSize);
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "d3d9.dll base=0x%08lX size=0x%08lX",
+        static_cast<unsigned long>(d3dBase), static_cast<unsigned long>(d3dSize));
+
+    const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
+    const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
+    if (create9) g_originalCreate9 = create9;
+    if (create9Ex) g_originalCreate9Ex = create9Ex;
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "GetProcAddress Direct3DCreate9=%p Direct3DCreate9Ex=%p",
+        reinterpret_cast<void*>(create9), reinterpret_cast<void*>(create9Ex));
+
     bool factoryHooked = false;
-    bool deviceHooked = false;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snapshot != INVALID_HANDLE_VALUE) {
         MODULEENTRY32W entry{};
         entry.dwSize = sizeof(entry);
         if (Module32FirstW(snapshot, &entry)) {
             do {
-                if (PatchModuleImports(entry.hModule, entry.modBaseSize)) factoryHooked = true;
+                if (IsTargetImportModule(entry.szModule) &&
+                    PatchModuleImports(entry.hModule, entry.modBaseSize)) factoryHooked = true;
             } while (Module32NextW(snapshot, &entry));
         }
         CloseHandle(snapshot);
+    } else {
+        synergylog::Write(g_module, L"SynergyInternal.log", "Module snapshot failed error=%lu", GetLastError());
     }
-
-    const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
-    const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
-    if (create9) g_originalCreate9 = create9;
-    if (create9Ex) g_originalCreate9Ex = create9Ex;
-
-    WNDCLASSEXW windowClass{};
-    windowClass.cbSize = sizeof(windowClass);
-    windowClass.lpfnWndProc = DefWindowProcW;
-    windowClass.hInstance = g_module;
-    windowClass.lpszClassName = L"SynergyInternalProbeWindow";
-    RegisterClassExW(&windowClass);
-    HWND probeWindow = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP,
-        0, 0, 16, 16, nullptr, nullptr, g_module, nullptr);
 
     if (create9) {
         IDirect3D9* d3d = create9(D3D_SDK_VERSION);
         if (d3d) {
             factoryHooked = PatchFactory(d3d, false) || factoryHooked;
-            if (probeWindow && ProbeExistingDevice(d3d, probeWindow, false)) deviceHooked = true;
             d3d->Release();
+        } else {
+            synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 factory probe returned null");
         }
     }
 
     if (create9Ex) {
         IDirect3D9Ex* d3dEx = nullptr;
-        if (SUCCEEDED(create9Ex(D3D_SDK_VERSION, &d3dEx)) && d3dEx) {
+        const HRESULT result = create9Ex(D3D_SDK_VERSION, &d3dEx);
+        if (SUCCEEDED(result) && d3dEx) {
             factoryHooked = PatchFactory(d3dEx, true) || factoryHooked;
-            if (probeWindow && ProbeExistingDevice(d3dEx, probeWindow, true)) deviceHooked = true;
             d3dEx->Release();
+        } else {
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "Direct3DCreate9Ex probe failed result=0x%08lX", static_cast<unsigned long>(result));
         }
     }
 
-    if (probeWindow) DestroyWindow(probeWindow);
-    UnregisterClassW(windowClass.lpszClassName, g_module);
-
-    if (deviceHooked) g_hookInstalled.store(true, std::memory_order_release);
-    if (!factoryHooked && !deviceHooked) {
+    if (!factoryHooked) {
         g_lastError.store(2, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log", "No D3D9 factory or import hooks installed");
         return false;
     }
 
-    g_lastError.store(deviceHooked ? 0 : 3, std::memory_order_release);
+    g_hookInstalled.store(true, std::memory_order_release);
+    g_lastError.store(3, std::memory_order_release);
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "Factory hooks installed; live device vtable hooks attach when CreateDevice is called");
     return true;
 }
+
 bool RestorePatches(std::vector<ImportPatch>& patches) {
     bool success = true;
     std::lock_guard<std::mutex> lock(g_patchMutex);
@@ -665,13 +898,22 @@ bool RestorePatches(std::vector<ImportPatch>& patches) {
             InterlockedExchangePointer(reinterpret_cast<void* volatile*>(iterator->slot), iterator->original);
         }
         DWORD ignored = 0;
-        VirtualProtect(iterator->slot, sizeof(void*), previousProtection, &ignored);
+        const BOOL restored = VirtualProtect(iterator->slot, sizeof(void*), previousProtection, &ignored);
+        if (!restored) success = false;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "hook restored slot=%p old=%p replacement=%p protection_restored=%u error=%lu",
+            iterator->slot, iterator->original, iterator->replacement,
+            restored ? 1u : 0u, restored ? 0ul : GetLastError());
     }
     if (success) patches.clear();
     return success;
 }
 
 bool RemoveHooks() {
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "RemoveHooks begin imports=%llu vtables=%llu",
+        static_cast<unsigned long long>(g_importPatches.size()),
+        static_cast<unsigned long long>(g_vtablePatches.size()));
     if (!RestorePatches(g_importPatches)) {
         g_lastError.store(90, std::memory_order_release);
         return false;
@@ -697,6 +939,7 @@ bool RemoveHooks() {
     }
 
     g_hookInstalled.store(false, std::memory_order_release);
+    synergylog::Write(g_module, L"SynergyInternal.log", "RemoveHooks complete");
     if (g_d3d9Module) {
         FreeLibrary(g_d3d9Module);
         g_d3d9Module = nullptr;
@@ -706,12 +949,27 @@ bool RemoveHooks() {
 
 
 void InternalWorker() {
+    synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker started");
     Config config;
     g_configPath = (std::filesystem::path(ModuleDirectory()) / L"config.json").wstring();
-    if (!LoadConfig(g_configPath, config) || !OffsetsConfigured(config)) {
+    const bool configLoaded = LoadConfig(g_configPath, config);
+    if (!configLoaded || !OffsetsConfigured(config)) {
         g_lastError.store(10, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "config invalid path=%ls loaded=%u offsets_valid=%u",
+            g_configPath.c_str(), configLoaded ? 1u : 0u,
+            configLoaded && OffsetsConfigured(config) ? 1u : 0u);
         return;
     }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "config path=%ls viewRootRva=0x%08lX checkOffset=0x%08lX expectedMethod=0x%08lX count=0x%08lX array=0x%08lX matrix=0x%08lX",
+        g_configPath.c_str(), static_cast<unsigned long>(config.engineViewRootRva),
+        static_cast<unsigned long>(config.viewRootVtableCheckOffset),
+        static_cast<unsigned long>(config.viewRootExpectedMethodRva),
+        static_cast<unsigned long>(config.viewCountOffset),
+        static_cast<unsigned long>(config.viewArrayPointerOffset),
+        static_cast<unsigned long>(config.viewSingleMatrixOffset));
+    LogTargetModules();
 
     g_engineViewRootRva.store(static_cast<std::uint32_t>(config.engineViewRootRva), std::memory_order_release);
     g_viewRootCheckOffset.store(static_cast<std::uint32_t>(config.viewRootVtableCheckOffset), std::memory_order_release);
@@ -746,12 +1004,20 @@ void InternalWorker() {
         if (!g_process.handle) {
             if (now >= nextAttach) {
                 if (AttachCurrentProcess(g_process, config)) {
+                    synergylog::Write(g_module, L"SynergyInternal.log",
+                        "AttachCurrentProcess success pid=%lu pointer_bits=%u clientBase=0x%08lX clientSize=0x%08lX engineBase=0x%08lX engineSize=0x%08lX hwnd=%p",
+                        GetCurrentProcessId(), g_process.targetPointerSize * 8,
+                        static_cast<unsigned long>(g_process.clientBase), g_process.clientSize,
+                        static_cast<unsigned long>(g_process.engineBase), g_process.engineSize,
+                        g_process.gameWindow);
                     g_clientBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.clientBase), std::memory_order_release);
                     g_engineBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.engineBase), std::memory_order_release);
                     nextScan = std::chrono::steady_clock::time_point{};
                     g_lastError.store(0, std::memory_order_release);
                 } else {
-                    g_lastError.store(11, std::memory_order_release);
+                    const unsigned long previous = static_cast<unsigned long>(g_lastError.exchange(11, std::memory_order_acq_rel));
+                    if (previous != 11) synergylog::Write(g_module, L"SynergyInternal.log",
+                        "AttachCurrentProcess failed; retry scheduled in 1000ms");
                 }
                 nextAttach = now + std::chrono::milliseconds(1000);
             }
@@ -766,6 +1032,19 @@ void InternalWorker() {
             auto freshCache = ScanNpcEntities(g_process, config, config.showFriendlyNpc, freshStats);
             const auto scanEnd = std::chrono::steady_clock::now();
             if (freshStats.scanComplete) {
+                static std::int32_t previousClasses = -1;
+                static std::int32_t previousHealth = -1;
+                static std::int32_t previousArmor = -1;
+                if (freshStats.clientClasses != previousClasses ||
+                    freshStats.netvarHealth != previousHealth || freshStats.netvarArmor != previousArmor) {
+                    synergylog::Write(g_module, L"SynergyInternal.log",
+                        "ClientClass/RecvTable scan classes=%d health_netvars=%d armor_netvars=%d entities=%d slots=%d",
+                        freshStats.clientClasses, freshStats.netvarHealth, freshStats.netvarArmor,
+                        freshStats.validEntities, freshStats.slotsRead);
+                    previousClasses = freshStats.clientClasses;
+                    previousHealth = freshStats.netvarHealth;
+                    previousArmor = freshStats.netvarArmor;
+                }
                 g_cachedEntities.store(
                     std::make_shared<const std::vector<CachedNpc>>(std::move(freshCache)),
                     std::memory_order_release);
@@ -775,12 +1054,10 @@ void InternalWorker() {
                 g_lastError.store(20, std::memory_order_release);
             }
             nextScan = now + std::chrono::milliseconds(500);
-            if (std::chrono::duration<double, std::milli>(scanEnd - scanStart).count() > 2.0) {
-                wchar_t message[128]{};
-                swprintf_s(message, L"SynergyInternal spike: full_scan %.2f ms\n",
-                    std::chrono::duration<double, std::milli>(scanEnd - scanStart).count());
-                OutputDebugStringW(message);
-            }
+            const double scanDuration = std::chrono::duration<double, std::milli>(scanEnd - scanStart).count();
+            if (scanDuration > 2.0) synergylog::Write(g_module, L"SynergyInternal.log",
+                "SPIKE operation=full_scan duration_ms=%.3f complete=%u",
+                scanDuration, freshStats.scanComplete ? 1u : 0u);
         }
 
         float matrix[16]{};
@@ -795,10 +1072,26 @@ void InternalWorker() {
         g_matrixFailureStage.store(static_cast<std::uint32_t>(matrixDiagnostics.failureStage), std::memory_order_release);
         g_matrixValid.store(matrixValid, std::memory_order_release);
 
-        if (!matrixValid) {
-            g_lastError.store(100 + static_cast<std::uint32_t>(matrixDiagnostics.failureStage), std::memory_order_release);
-        } else if (g_lastError.load(std::memory_order_acquire) >= 100) {
-            g_lastError.store(0, std::memory_order_release);
+        const unsigned long matrixError = matrixValid ? 0ul :
+            100ul + static_cast<unsigned long>(matrixDiagnostics.failureStage);
+        static int previousMatrixState = -1;
+        static unsigned long previousMatrixError = 0xFFFFFFFFul;
+        const int matrixState = matrixValid ? 1 : 0;
+        if (matrixState != previousMatrixState || matrixError != previousMatrixError) {
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "matrix state valid=%u address=0x%08lX rva=0x%08lX failure_stage=%d error=%lu",
+                matrixValid ? 1u : 0u, static_cast<unsigned long>(matrixDiagnostics.matrixAddress),
+                static_cast<unsigned long>(matrixDiagnostics.matrixAddress >= g_process.engineBase ?
+                    matrixDiagnostics.matrixAddress - g_process.engineBase : 0),
+                matrixDiagnostics.failureStage, matrixError);
+            previousMatrixState = matrixState;
+            previousMatrixError = matrixError;
+        }
+        if (matrixValid) {
+            if (g_lastError.load(std::memory_order_acquire) >= 100)
+                g_lastError.store(0, std::memory_order_release);
+        } else {
+            g_lastError.store(matrixError, std::memory_order_release);
         }
 
         auto frame = std::make_shared<InternalFrame>();
@@ -824,16 +1117,14 @@ void InternalWorker() {
         }
 
         g_frame.store(std::move(frame), std::memory_order_release);
-        if (std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count() > 2.0) {
-            wchar_t message[128]{};
-            swprintf_s(message, L"SynergyInternal spike: matrix_read %.2f ms\n",
-                std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count());
-            OutputDebugStringW(message);
-        }
+        const double matrixDuration = std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count();
+        if (matrixDuration > 2.0) synergylog::Write(g_module, L"SynergyInternal.log",
+            "SPIKE operation=matrix_read duration_ms=%.3f", matrixDuration);
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
     CloseProcess(g_process);
+    synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker stopped");
     if (g_sharedSettings) {
         UnmapViewOfFile(g_sharedSettings);
         g_sharedSettings = nullptr;
@@ -845,20 +1136,49 @@ void InternalWorker() {
 }
 
 DWORD WINAPI InitializeThread(LPVOID) {
-    const bool hooksInstalled = InstallFactoryHooks();
-    g_ready.store(hooksInstalled, std::memory_order_release);
-    if (hooksInstalled) {
+    synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread started");
+    try {
+        LogTargetModules();
+        const bool hooksInstalled = InstallFactoryHooks();
+        if (!hooksInstalled) {
+            g_ready.store(false, std::memory_order_release);
+            synergylog::Write(g_module, L"SynergyInternal.log", "Initialization failed: factory hooks unavailable");
+            const bool removed = RemoveHooks();
+            synergylog::Write(g_module, L"SynergyInternal.log", "Initialization cleanup removed_hooks=%u",
+                removed ? 1u : 0u);
+            if (removed) {
+                RemoveExceptionFilter();
+                FreeLibraryAndExitThread(g_module, 0);
+            }
+            return 0;
+        }
+        g_ready.store(true, std::memory_order_release);
         g_worker = std::thread(InternalWorker);
+        synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread completed");
+        return 1;
+    } catch (...) {
+        g_lastError.store(95, std::memory_order_release);
+        g_ready.store(false, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread caught C++ exception");
+        const bool removed = RemoveHooks();
+        if (removed) {
+            RemoveExceptionFilter();
+            FreeLibraryAndExitThread(g_module, 0);
+        }
+        return 0;
     }
-    return 0;
 }
 
 bool StopInternal() {
+    synergylog::Write(g_module, L"SynergyInternal.log", "Unload requested");
     g_stop.store(true, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
     const bool hooksRemoved = RemoveHooks();
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
+    if (hooksRemoved) RemoveExceptionFilter();
+    synergylog::Write(g_module, L"SynergyInternal.log", "Unload completed hooks_removed=%u",
+        hooksRemoved ? 1u : 0u);
     return hooksRemoved;
 }
 }
@@ -906,12 +1226,29 @@ extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalGetDiagnostics(LPVO
     return 1;
 }
 
+extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalStart(LPVOID) {
+    if (!g_module) return 0;
+    bool expected = false;
+    if (!g_startRequested.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return 1;
+    g_stop.store(false, std::memory_order_release);
+    InstallExceptionFilter();
+    synergylog::Write(g_module, L"SynergyInternal.log", "SynergyInternalStart called after DllMain returned");
+    HANDLE thread = CreateThread(nullptr, 0, InitializeThread, nullptr, 0, nullptr);
+    if (!thread) {
+        const DWORD error = GetLastError();
+        g_startRequested.store(false, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log", "CreateThread initialization failed error=%lu", error);
+        return 0;
+    }
+    CloseHandle(thread);
+    synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread queued");
+    return 1;
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
         DisableThreadLibraryCalls(instance);
-        HANDLE thread = CreateThread(nullptr, 0, InitializeThread, nullptr, 0, nullptr);
-        if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stop.store(true, std::memory_order_release);
     }

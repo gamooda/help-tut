@@ -36,4 +36,4 @@ struct InternalSharedSettings {
     volatile LONG hotkey = VK_F8;
 };
 
-constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay031.Settings";
+constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay032.Settings";
