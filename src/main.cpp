@@ -345,7 +345,7 @@ void CreateControls(HWND window) {
     SendMessageW(g_modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Internal (Valve signature required)"));
     SendMessageW(g_modeCombo, CB_SETCURSEL, 0, 0);
 
-    g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show friendly / neutral NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 330, 270, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
+    g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show supported friendly NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 330, 270, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
     SendMessageW(g_friendlyCheck, BM_SETCHECK, BST_UNCHECKED, 0);
 
     CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 371, 110, 24, window, nullptr, g_instance, nullptr);
