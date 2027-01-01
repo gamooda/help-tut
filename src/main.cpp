@@ -305,7 +305,7 @@ void SetOverlayStatus() {
 }
 
 void SetScanStatus(const ScanStats& stats) {
-    wchar_t text[768]{};
+    wchar_t text[1400]{};
     if (!stats.matrixValid) {
         wcscpy_s(text, L"Waiting for an active in-game camera");
     } else if (!stats.indexRead) {
@@ -314,14 +314,16 @@ void SetScanStatus(const ScanStats& stats) {
         swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
     } else {
         swprintf_s(text,
-            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | frame %.2f ms | HP off 0x%llX | value %d | hasHealth %d",
+            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | frame %.2f ms | HP off 0x%llX | value %d | hasHealth %d\nMax tick %.2f ms | skipped %llu | scan %.2f | matrix %.2f | NPC %.2f | window %.2f ms | spike %d",
             stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.classMatches,
             stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.hostileMatches,
             stats.friendlyMatches, stats.validEntities, stats.projectedEntities,
             stats.clientClasses, stats.netvarHealth, stats.netvarArmor,
             stats.matrixTicksPerSecond, stats.markerTicksPerSecond, stats.matrixAgeMs,
             stats.drawAgeMs, stats.frameTimeMs, static_cast<unsigned long long>(stats.healthOffset),
-            stats.healthSample, stats.healthHasValue ? 1 : 0);
+            stats.healthSample, stats.healthHasValue ? 1 : 0, stats.maxTickMs,
+            static_cast<unsigned long long>(stats.skippedFrames), stats.scanDurationMs,
+            stats.matrixDurationMs, stats.npcReadDurationMs, stats.windowUpdateMs, stats.spikeOperation);
     }
 
     const std::wstring value(text);
@@ -376,6 +378,7 @@ void UpdateDistanceFromControl(bool save) {
     g_maxDistance.store(distance);
     g_config.maxDistance = distance;
     UpdateDistanceValue();
+    PublishInternalSettings();
     if (save || g_internalMode) SaveMaxDistance();
 }
 
@@ -621,6 +624,7 @@ void ToggleOverlay() {
     if (g_internalMode) {
         g_internalVisible = !g_internalVisible;
         SaveConfigValue("internal_visible", g_internalVisible ? "true" : "false");
+        PublishInternalSettings();
         SetOverlayStatus();
         UpdateInternalUi(false);
         return;
@@ -636,6 +640,7 @@ void RegisterSelectedHotkey() {
     g_hotkey = selection == 1 ? VK_INSERT : VK_F8;
     g_config.hotkey = static_cast<std::int32_t>(g_hotkey);
     SaveConfigValue("hotkey", std::to_string(g_hotkey));
+    PublishInternalSettings();
 
     if (!RegisterHotKey(g_mainWindow, HOTKEY_ID, MOD_NOREPEAT, g_hotkey)) {
         SetWindowTextW(g_overlayStatus, L"Hotkey registration failed");
@@ -680,10 +685,12 @@ void SelectRenderMode(int selection) {
         g_internalVisible = true;
         g_config.internalVisible = true;
         SaveConfigValue("internal_visible", "true");
+        PublishInternalSettings();
     } else {
         g_internalVisible = false;
         g_config.internalVisible = false;
         SaveConfigValue("internal_visible", "false");
+        PublishInternalSettings();
         if (g_process.handle) StartWorker();
     }
 
@@ -766,7 +773,7 @@ void UpdateOverlay() {
         g_workerPaused.store(true, std::memory_order_release);
         if (g_overlayWindow) PublishRenderFrame(RECT{}, false);
         SetWindowTextW(g_offsetStatus, L"Internal mode selected");
-        SetScanStatus(ScanStats{});
+        SetWindowTextW(g_scanStatus, L"Internal runtime diagnostics are shown in the Internal status panel");
         return;
     }
 
@@ -904,6 +911,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
             g_showFriendlyNpc.store(enabled);
             g_config.showFriendlyNpc = enabled;
             SaveConfigValue("show_friendly", enabled ? "true" : "false");
+            PublishInternalSettings();
             SetOverlayStatus();
         }
         if (identifier == ID_BOX_STYLE && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -911,6 +919,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
             g_boxStyleSelection.store(style);
             g_config.boxStyle = style;
             SaveConfigValue("box_style", std::to_string(style));
+            PublishInternalSettings();
             SetOverlayStatus();
         }
         return 0;
