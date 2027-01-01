@@ -95,6 +95,9 @@ std::wstring g_configPath;
 std::wstring g_internalDllPath;
 std::chrono::steady_clock::time_point g_nextInternalPoll{};
 
+void UpdateInternalUi(bool pollModule);
+void UpdateOverlay();
+
 std::wstring ExecutableDirectory() {
     std::wstring path(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -370,6 +373,8 @@ void DetachGame(const wchar_t* reason) {
     if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(hiddenSnapshot));
     CloseProcess(g_process);
     g_gameWasForeground = false;
+    g_internalLoaded = false;
+    g_internalReady = false;
     g_overlayWidth.store(0);
     g_overlayHeight.store(0);
     SetWindowTextW(g_gameStatus, reason);
@@ -385,12 +390,14 @@ void AutoAttachGame() {
 
     if (!AttachProcess(g_process, g_config)) {
         SetWindowTextW(g_gameStatus, L"Searching for Synergy...");
+        UpdateInternalUi(false);
         return;
     }
 
     if (!g_process.layoutValidated) {
         CloseProcess(g_process);
         SetWindowTextW(g_gameStatus, L"Synergy found, but this DLL build is unsupported");
+        UpdateInternalUi(false);
         return;
     }
 
@@ -673,7 +680,7 @@ void CreateControls(HWND window) {
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_CREATE) {
         CreateControls(window);
-        RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F8);
+        RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, g_hotkey);
         SetTimer(window, ID_TIMER, 8, nullptr);
         return 0;
     }
@@ -681,13 +688,24 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
     if (message == WM_COMMAND) {
         const int identifier = LOWORD(wParam);
         if (identifier == ID_EXIT && HIWORD(wParam) == BN_CLICKED) DestroyWindow(window);
+        if (identifier == ID_RENDER_MODE && HIWORD(wParam) == CBN_SELCHANGE) {
+            SelectRenderMode(static_cast<int>(SendMessageW(g_renderModeCombo, CB_GETCURSEL, 0, 0)));
+        }
+        if (identifier == ID_INJECT_INTERNAL && HIWORD(wParam) == BN_CLICKED) InjectInternalModule();
+        if (identifier == ID_UNLOAD_INTERNAL && HIWORD(wParam) == BN_CLICKED) UnloadInternalModule();
         if (identifier == ID_HOTKEY && HIWORD(wParam) == CBN_SELCHANGE) RegisterSelectedHotkey();
         if (identifier == ID_FRIENDLY && HIWORD(wParam) == BN_CLICKED) {
-            g_showFriendlyNpc.store(SendMessageW(g_friendlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            const bool enabled = SendMessageW(g_friendlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_showFriendlyNpc.store(enabled);
+            g_config.showFriendlyNpc = enabled;
+            SaveConfigValue("show_friendly", enabled ? "true" : "false");
             SetOverlayStatus();
         }
         if (identifier == ID_BOX_STYLE && HIWORD(wParam) == CBN_SELCHANGE) {
-            g_boxStyleSelection.store(static_cast<int>(SendMessageW(g_boxStyleCombo, CB_GETCURSEL, 0, 0)));
+            const int style = static_cast<int>(SendMessageW(g_boxStyleCombo, CB_GETCURSEL, 0, 0));
+            g_boxStyleSelection.store(style);
+            g_config.boxStyle = style;
+            SaveConfigValue("box_style", std::to_string(style));
             SetOverlayStatus();
         }
         return 0;
@@ -717,6 +735,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
     if (message == WM_DESTROY) {
         KillTimer(window, ID_TIMER);
         UnregisterHotKey(window, HOTKEY_ID);
+        if (g_internalLoaded && g_process.processId) UnloadInternalModule();
         StopWorker();
         StopRenderThread();
         CloseProcess(g_process);
@@ -734,7 +753,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
     g_offsetsReady = LoadConfig(g_configPath, g_config) && OffsetsConfigured(g_config);
+    g_internalDllPath = (std::filesystem::path(ExecutableDirectory()) / L"SynergyInternal.dll").wstring();
     g_maxDistance.store(std::clamp(g_config.maxDistance, 0.0f, 20000.0f));
+    g_showFriendlyNpc.store(g_config.showFriendlyNpc);
+    g_boxStyleSelection.store(std::clamp(g_config.boxStyle, 0, 1));
+    g_hotkey = g_config.hotkey == VK_INSERT ? VK_INSERT : VK_F8;
+    g_internalMode = g_config.renderMode == 1;
+    g_internalVisible = g_config.internalVisible;
     INITCOMMONCONTROLSEX controls{};
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_BAR_CLASSES;
@@ -751,7 +776,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 660, 510, nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 690, 540, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
 
     if (!g_offsetsReady) {
