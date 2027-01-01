@@ -222,14 +222,26 @@ void PublishSnapshot(std::vector<EntityMarker> markers, const ScanStats& stats) 
 }
 
 void PublishRenderFrame(const RECT& bounds, bool visible) {
+    const int style = static_cast<int>(SelectedBoxStyle());
+    const bool boundsChanged = !g_hasLastRenderBounds ||
+        std::abs(bounds.left - g_lastRenderBounds.left) > 1 ||
+        std::abs(bounds.top - g_lastRenderBounds.top) > 1 ||
+        std::abs(bounds.right - g_lastRenderBounds.right) > 1 ||
+        std::abs(bounds.bottom - g_lastRenderBounds.bottom) > 1;
+    if (!boundsChanged && visible == g_lastRenderVisible && style == g_lastRenderStyle) return;
+
     g_renderVersion.fetch_add(1, std::memory_order_seq_cst);
     g_renderLeft.store(bounds.left, std::memory_order_seq_cst);
-    g_renderTop.store(bounds.top, std::memory_order_relaxed);
-    g_renderRight.store(bounds.right, std::memory_order_relaxed);
-    g_renderBottom.store(bounds.bottom, std::memory_order_relaxed);
-    g_renderVisible.store(visible, std::memory_order_relaxed);
-    g_renderStyle.store(static_cast<int>(SelectedBoxStyle()), std::memory_order_relaxed);
+    g_renderTop.store(bounds.top, std::memory_order_seq_cst);
+    g_renderRight.store(bounds.right, std::memory_order_seq_cst);
+    g_renderBottom.store(bounds.bottom, std::memory_order_seq_cst);
+    g_renderVisible.store(visible, std::memory_order_seq_cst);
+    g_renderStyle.store(style, std::memory_order_seq_cst);
     g_renderVersion.fetch_add(1, std::memory_order_seq_cst);
+    g_lastRenderBounds = bounds;
+    g_lastRenderVisible = visible;
+    g_lastRenderStyle = style;
+    g_hasLastRenderBounds = true;
 }
 
 void OverlayRenderThread() {
@@ -253,7 +265,12 @@ void OverlayRenderThread() {
             if (versionStart == versionEnd &&
                 (versionEnd != lastRenderVersion || snapshotVersion != lastSnapshotVersion)) {
                 const FrameSnapshot& snapshot = g_snapshotExchange.Consume();
+                const auto updateStart = std::chrono::steady_clock::now();
                 UpdateOverlayWindow(g_overlayWindow, bounds, snapshot.markers, visible, style);
+                const double updateMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - updateStart).count();
+                g_windowUpdateMs.store(updateMs, std::memory_order_release);
+                if (updateMs > 2.0) WriteSpikeLog(L"window_update", updateMs);
                 lastRenderVersion = versionEnd;
                 lastSnapshotVersion = snapshotVersion;
             }
