@@ -849,7 +849,7 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         const bool classHostile = IsHostileClassName(networkName);
         const bool classFriendly = IsFriendlyClassName(networkName);
         const bool recognizedClass = genericAi || listedFriendly || listedHostile ||
-            classHostile || classFriendly || hasClientClass;
+            classHostile || classFriendly;
 
         const NetvarOffsets classOffsets = hasClientClass ? classIt->second.offsets : NetvarOffsets{};
         const std::uint64_t teamOffset = classOffsets.team != 0 ? classOffsets.team : config.teamOffset;
@@ -862,14 +862,14 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         const bool teamHostile = hasTeam && team == 2;
         const bool teamFriendly = hasTeam && team == 3;
 
-        if (!recognizedClass && !teamHostile) continue;
-        ++stats.classMatches;
+        if (!recognizedClass && !teamHostile && !(showFriendly && teamFriendly)) continue;
+        if (recognizedClass) ++stats.classMatches;
         if (teamHostile || teamFriendly) ++stats.teamMatches;
 
         std::uint8_t lifeState = 0;
-        const bool hasLifeState = lifeStateOffset != 0 &&
-            ReadValue(state.handle, entity + lifeStateOffset, lifeState);
-        if (hasLifeState && lifeState != 0) continue;
+        if (lifeStateOffset != 0) {
+            if (!ReadValue(state.handle, entity + lifeStateOffset, lifeState) || lifeState != 0) continue;
+        }
         ++stats.lifeStatePassed;
 
         std::uint64_t weaponVtableRva = 0;
@@ -925,12 +925,16 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
     if (!state.handle) return entities;
 
     for (const auto& entry : cached) {
+        std::uint32_t currentVtable = 0;
+        if (!ReadValue(state.handle, entry.identity, currentVtable) ||
+            currentVtable < state.clientBase || currentVtable >= state.clientBase + state.clientSize ||
+            static_cast<std::uint64_t>(currentVtable - state.clientBase) != entry.vtableRva) continue;
+
         const std::uint64_t lifeStateOffset = entry.netvars.lifeState != 0 ?
             entry.netvars.lifeState : config.lifeStateOffset;
         std::uint8_t lifeState = 0;
         if (lifeStateOffset != 0 &&
-            ReadValue(state.handle, entry.identity + lifeStateOffset, lifeState) &&
-            lifeState != 0) continue;
+            (!ReadValue(state.handle, entry.identity + lifeStateOffset, lifeState) || lifeState != 0)) continue;
         ++stats.lifeStatePassed;
 
         Vec3 origin{};
