@@ -192,7 +192,7 @@ bool UnloadInternal(DWORD processId, const std::wstring& dllPath) {
     return Unload(processId, dllPath);
 }
 
-bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics) {
+bool GetInternalDiagnostics(DWORD processId, const std::wstring& dllPath, InternalDiagnostics& diagnostics) {
     diagnostics = {};
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, processId);
@@ -204,7 +204,7 @@ bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics) {
         return false;
     }
 
-    HMODULE localDll = LoadLibraryExW(L"SynergyInternal.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    HMODULE localDll = LoadLibraryExW(dllPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     if (!localDll) {
         CloseHandle(process);
         return false;
