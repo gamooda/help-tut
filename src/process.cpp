@@ -20,9 +20,9 @@ struct Vec3 {
 };
 
 struct ClipPoint {
-    float x;
-    float y;
-    float w;
+    double x;
+    double y;
+    double w;
 };
 
 template <typename T>
@@ -198,14 +198,20 @@ bool ResolveWeapon(HANDLE process, const ProcessState& state, const Config& conf
 }
 
 ClipPoint TransformPoint(const Vec3& point, const float* matrix) {
+    const double x = static_cast<double>(point.x);
+    const double y = static_cast<double>(point.y);
+    const double z = static_cast<double>(point.z);
     return {
-        matrix[0] * point.x + matrix[1] * point.y + matrix[2] * point.z + matrix[3],
-        matrix[4] * point.x + matrix[5] * point.y + matrix[6] * point.z + matrix[7],
-        matrix[12] * point.x + matrix[13] * point.y + matrix[14] * point.z + matrix[15]
+        static_cast<double>(matrix[0]) * x + static_cast<double>(matrix[1]) * y +
+            static_cast<double>(matrix[2]) * z + static_cast<double>(matrix[3]),
+        static_cast<double>(matrix[4]) * x + static_cast<double>(matrix[5]) * y +
+            static_cast<double>(matrix[6]) * z + static_cast<double>(matrix[7]),
+        static_cast<double>(matrix[12]) * x + static_cast<double>(matrix[13]) * y +
+            static_cast<double>(matrix[14]) * z + static_cast<double>(matrix[15])
     };
 }
 
-ClipPoint Interpolate(const ClipPoint& a, const ClipPoint& b, float t) {
+ClipPoint Interpolate(const ClipPoint& a, const ClipPoint& b, double t) {
     return {
         a.x + (b.x - a.x) * t,
         a.y + (b.y - a.y) * t,
@@ -214,37 +220,36 @@ ClipPoint Interpolate(const ClipPoint& a, const ClipPoint& b, float t) {
 }
 
 bool ToScreen(const ClipPoint& point, int width, int height, POINT& result) {
-    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.w) || point.w < 0.01f) return false;
-    const float normalizedX = point.x / point.w;
-    const float normalizedY = point.y / point.w;
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.w) || point.w <= 0.01) return false;
+    const double normalizedX = point.x / point.w;
+    const double normalizedY = point.y / point.w;
     if (!std::isfinite(normalizedX) || !std::isfinite(normalizedY)) return false;
-    if (std::abs(normalizedX) > 8.0f || std::abs(normalizedY) > 8.0f) return false;
+    if (std::abs(normalizedX) > 8.0 || std::abs(normalizedY) > 8.0) return false;
 
-    result.x = static_cast<LONG>((normalizedX + 1.0f) * 0.5f * static_cast<float>(width));
-    result.y = static_cast<LONG>((1.0f - normalizedY) * 0.5f * static_cast<float>(height));
+    const double screenX = (normalizedX + 1.0) * 0.5 * static_cast<double>(width);
+    const double screenY = (1.0 - normalizedY) * 0.5 * static_cast<double>(height);
+    if (!std::isfinite(screenX) || !std::isfinite(screenY)) return false;
+    result.x = static_cast<LONG>(std::llround(screenX));
+    result.y = static_cast<LONG>(std::llround(screenY));
     return true;
 }
 
 bool ResolveMatrixAddress(const ProcessState& state, const Config& config, std::uintptr_t viewRoot, std::uintptr_t& matrixAddress) {
-    std::int32_t viewCountA = 0;
-    std::int32_t viewCountB = 0;
-    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCountA)) return false;
-    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCountB)) return false;
-    if (viewCountA != viewCountB || viewCountA < 1 || viewCountA > 16) return false;
+    std::int32_t viewCount = 0;
+    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCount)) return false;
+    if (viewCount < 1 || viewCount > 16) return false;
 
-    if (viewCountA == 1) {
+    if (viewCount == 1) {
         matrixAddress = viewRoot + config.viewSingleMatrixOffset;
         return true;
     }
 
-    std::uintptr_t viewArrayA = 0;
-    std::uintptr_t viewArrayB = 0;
-    if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArrayA)) return false;
-    if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArrayB)) return false;
-    if (viewArrayA == 0 || viewArrayA != viewArrayB) return false;
+    std::uintptr_t viewArray = 0;
+    if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArray) || viewArray == 0) return false;
 
-    const auto displacement = static_cast<std::int64_t>(static_cast<std::uint64_t>(viewCountA) * config.viewRecordStride);
-    const auto signedAddress = static_cast<std::int64_t>(viewArrayA) + displacement + config.viewMatrixArrayAdjustment;
+    const auto displacement = static_cast<std::int64_t>(static_cast<std::uint64_t>(viewCount) * config.viewRecordStride);
+    const auto signedAddress = static_cast<std::int64_t>(viewArray) + displacement + config.viewMatrixArrayAdjustment;
     if (signedAddress <= 0) return false;
 
     matrixAddress = static_cast<std::uintptr_t>(signedAddress);
@@ -252,42 +257,25 @@ bool ResolveMatrixAddress(const ProcessState& state, const Config& config, std::
 }
 
 bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]) {
-    std::array<float, 16> first{};
-    std::array<float, 16> second{};
-    bool matched = false;
+    SIZE_T bytesRead = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), matrix,
+        sizeof(float) * 16, &bytesRead) || bytesRead != sizeof(float) * 16) return false;
 
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        SIZE_T firstRead = 0;
-        SIZE_T secondRead = 0;
-        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), first.data(), sizeof(first), &firstRead) ||
-            firstRead != sizeof(first)) continue;
-        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), second.data(), sizeof(second), &secondRead) ||
-            secondRead != sizeof(second)) continue;
-        if (std::memcmp(first.data(), second.data(), sizeof(first)) == 0) {
-            matched = true;
-            break;
-        }
-    }
-
-    if (!matched) return false;
-
-    float xMagnitude = 0.0f;
-    float yMagnitude = 0.0f;
-    float wMagnitude = 0.0f;
+    double xMagnitude = 0.0;
+    double yMagnitude = 0.0;
+    double wMagnitude = 0.0;
 
     for (int index = 0; index < 16; ++index) {
-        if (!std::isfinite(second[index])) return false;
+        if (!std::isfinite(matrix[index]) || std::abs(matrix[index]) > 100000000.0f) return false;
     }
 
     for (int index = 0; index < 4; ++index) {
-        xMagnitude += second[index] * second[index];
-        yMagnitude += second[4 + index] * second[4 + index];
-        wMagnitude += second[12 + index] * second[12 + index];
+        xMagnitude += static_cast<double>(matrix[index]) * matrix[index];
+        yMagnitude += static_cast<double>(matrix[4 + index]) * matrix[4 + index];
+        wMagnitude += static_cast<double>(matrix[12 + index]) * matrix[12 + index];
     }
 
-    if (xMagnitude < 0.000001f || yMagnitude < 0.000001f || wMagnitude < 0.000001f) return false;
-    std::copy(second.begin(), second.end(), matrix);
-    return true;
+    return xMagnitude > 0.000001 && yMagnitude > 0.000001 && wMagnitude > 0.000001;
 }
 struct ClientClassInfo {
     std::string networkName;
@@ -750,21 +738,18 @@ void CloseProcess(ProcessState& state) {
 bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]) {
     if (!state.handle || state.engineBase == 0) return false;
 
-    std::uintptr_t viewRootA = 0;
-    std::uintptr_t viewRootB = 0;
-    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRootA)) return false;
-    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRootB)) return false;
-    if (viewRootA == 0 || viewRootA != viewRootB) return false;
+    std::uintptr_t viewRoot = 0;
+    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) || viewRoot == 0) return false;
 
     std::uintptr_t viewVtable = 0;
-    if (!ReadPointer(state.handle, viewRootA, 4, viewVtable) || viewVtable == 0) return false;
+    if (!ReadPointer(state.handle, viewRoot, 4, viewVtable) || viewVtable == 0) return false;
 
     std::uintptr_t expectedMethod = 0;
     if (!ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod)) return false;
     if (expectedMethod != state.engineBase + config.viewRootExpectedMethodRva) return false;
 
     std::uintptr_t matrixAddress = 0;
-    if (!ResolveMatrixAddress(state, config, viewRootA, matrixAddress)) return false;
+    if (!ResolveMatrixAddress(state, config, viewRoot, matrixAddress)) return false;
     return ReadStableMatrixAt(state.handle, matrixAddress, matrix);
 }
 
@@ -962,14 +947,43 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
         npc.team = entry.team;
         npc.friendly = entry.friendly;
 
-        if (entry.netvars.health != 0 &&
-            ReadValue(state.handle, entry.identity + entry.netvars.health, npc.health)) {
-            npc.hasHealth = npc.health >= 0 && npc.health <= 100000;
-        }
         if (entry.netvars.maxHealth != 0 &&
             ReadValue(state.handle, entry.identity + entry.netvars.maxHealth, npc.maxHealth)) {
             npc.hasMaxHealth = npc.maxHealth > 0 && npc.maxHealth <= 100000;
         }
+
+        std::uint64_t healthOffset = entry.netvars.health;
+        const bool fallbackClass = npc.name == L"Metrocop" || npc.name == L"Combine Soldier" ||
+            npc.name == L"Combine Shotgunner" || npc.name == L"Vortigaunt";
+        if (healthOffset == 0 && fallbackClass) healthOffset = 0xAC;
+        std::int32_t healthValue = 0;
+        bool healthRead = healthOffset != 0 &&
+            ReadValue(state.handle, entry.identity + healthOffset, healthValue);
+        bool healthValid = healthRead && healthValue >= 1 && healthValue <= 100000;
+        if (healthValid && npc.hasMaxHealth && healthValue > npc.maxHealth) healthValid = false;
+
+        if (!healthValid && healthOffset != 0 && healthOffset != 0xAC && fallbackClass) {
+            healthOffset = 0xAC;
+            healthRead = ReadValue(state.handle, entry.identity + healthOffset, healthValue);
+            healthValid = healthRead && healthValue >= 1 && healthValue <= 100000;
+            if (healthValid && npc.hasMaxHealth && healthValue > npc.maxHealth) healthValid = false;
+        }
+
+        if (healthOffset != 0 && stats.healthOffset == 0) stats.healthOffset = healthOffset;
+        if (healthRead) {
+            if (!stats.healthSampleSet) {
+                stats.healthSample = healthValue;
+                stats.healthSampleSet = true;
+                stats.healthHasValue = healthValid;
+            }
+            if (healthValid) ++stats.healthReadCount;
+        }
+        if (healthValid) {
+            npc.health = healthValue;
+            npc.hasHealth = true;
+            npc.healthOffset = healthOffset;
+        }
+
         if (entry.netvars.armor != 0 &&
             ReadValue(state.handle, entry.identity + entry.netvars.armor, npc.armor)) {
             npc.hasArmor = npc.armor >= 0 && npc.armor <= 100000;
@@ -982,11 +996,13 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
     return entities;
 }
 
-std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height) {
+std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities,
+    const float matrix[16], int width, int height, float maxDistance) {
     std::vector<EntityMarker> markers;
     if (width <= 0 || height <= 0) return markers;
 
-    constexpr float nearW = 0.01f;
+    constexpr double nearW = 0.01;
+    constexpr double farBoxDepth = 2600.0;
     constexpr std::array<std::array<int, 2>, 12> edges{{
         {{0, 4}}, {{1, 5}}, {{2, 6}}, {{3, 7}},
         {{0, 2}}, {{1, 3}}, {{4, 6}}, {{5, 7}},
@@ -994,73 +1010,124 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
     }};
 
     for (const auto& entity : entities) {
-        std::array<ClipPoint, 8> clip{};
-        int corner = 0;
-
-        for (int x = 0; x < 2; ++x) {
-            for (int y = 0; y < 2; ++y) {
-                for (int z = 0; z < 2; ++z) {
-                    Vec3 point{
-                        entity.origin[0] + (x == 0 ? entity.mins[0] : entity.maxs[0]),
-                        entity.origin[1] + (y == 0 ? entity.mins[1] : entity.maxs[1]),
-                        entity.origin[2] + (z == 0 ? entity.mins[2] : entity.maxs[2])
-                    };
-                    clip[corner++] = TransformPoint(point, matrix);
-                }
-            }
-        }
+        const Vec3 center{
+            entity.origin[0] + (entity.mins[0] + entity.maxs[0]) * 0.5f,
+            entity.origin[1] + (entity.mins[1] + entity.maxs[1]) * 0.5f,
+            entity.origin[2] + (entity.mins[2] + entity.maxs[2]) * 0.5f
+        };
+        const ClipPoint centerClip = TransformPoint(center, matrix);
+        if (!std::isfinite(centerClip.x) || !std::isfinite(centerClip.y) ||
+            !std::isfinite(centerClip.w) || centerClip.w <= nearW) continue;
+        if (maxDistance > 0.0f && centerClip.w > static_cast<double>(maxDistance)) continue;
 
         EntityMarker marker;
         marker.identity = entity.identity;
         marker.name = entity.name;
         marker.friendly = entity.friendly;
 
-        LONG left = std::numeric_limits<LONG>::max();
-        LONG top = std::numeric_limits<LONG>::max();
-        LONG right = std::numeric_limits<LONG>::min();
-        LONG bottom = std::numeric_limits<LONG>::min();
-        bool hasPoint = false;
+        if (centerClip.w >= farBoxDepth) {
+            const float centerX = entity.origin[0] + (entity.mins[0] + entity.maxs[0]) * 0.5f;
+            const float centerY = entity.origin[1] + (entity.mins[1] + entity.maxs[1]) * 0.5f;
+            const Vec3 feet{centerX, centerY, entity.origin[2] + entity.mins[2]};
+            const Vec3 head{centerX, centerY, entity.origin[2] + entity.maxs[2]};
+            const ClipPoint feetClip = TransformPoint(feet, matrix);
+            const ClipPoint headClip = TransformPoint(head, matrix);
+            POINT feetScreen{};
+            POINT headScreen{};
+            POINT centerScreen{};
+            if (!ToScreen(centerClip, width, height, centerScreen)) continue;
 
-        for (const auto& edge : edges) {
-            ClipPoint a = clip[edge[0]];
-            ClipPoint b = clip[edge[1]];
+            const bool feetValid = ToScreen(feetClip, width, height, feetScreen);
+            const bool headValid = ToScreen(headClip, width, height, headScreen);
+            double heightPixels = feetValid && headValid ?
+                std::abs(static_cast<double>(feetScreen.y) - headScreen.y) : 0.0;
+            if (!std::isfinite(heightPixels)) heightPixels = 0.0;
+            heightPixels = std::clamp(heightPixels, 5.0, 34.0);
+            const double widthPixels = std::clamp(heightPixels * 0.52, 3.0, 18.0);
+            const double bottomY = feetValid ? static_cast<double>(feetScreen.y) :
+                static_cast<double>(centerScreen.y) + heightPixels * 0.5;
+            const double centerXScreen = feetValid && headValid ?
+                (static_cast<double>(feetScreen.x) + headScreen.x) * 0.5 :
+                static_cast<double>(centerScreen.x);
 
-            if (!std::isfinite(a.w) || !std::isfinite(b.w) ||
-                !std::isfinite(a.x) || !std::isfinite(a.y) ||
-                !std::isfinite(b.x) || !std::isfinite(b.y)) continue;
-            if (a.w < nearW && b.w < nearW) continue;
+            const LONG left = static_cast<LONG>(std::llround(centerXScreen - widthPixels * 0.5));
+            const LONG right = static_cast<LONG>(std::llround(centerXScreen + widthPixels * 0.5));
+            const LONG top = static_cast<LONG>(std::llround(bottomY - heightPixels));
+            const LONG bottom = static_cast<LONG>(std::llround(bottomY));
+            if (right <= 0 || left >= width || bottom <= 0 || top >= height) continue;
 
-            if (a.w < nearW) {
-                const float t = (nearW - a.w) / (b.w - a.w);
-                a = Interpolate(a, b, t);
+            marker.bounds = {left, top, right, bottom};
+            marker.use2D = true;
+            marker.showLabel = heightPixels >= 14.0 && widthPixels >= 7.0;
+        } else {
+            std::array<ClipPoint, 8> clip{};
+            int corner = 0;
+
+            for (int x = 0; x < 2; ++x) {
+                for (int y = 0; y < 2; ++y) {
+                    for (int z = 0; z < 2; ++z) {
+                        Vec3 point{
+                            entity.origin[0] + (x == 0 ? entity.mins[0] : entity.maxs[0]),
+                            entity.origin[1] + (y == 0 ? entity.mins[1] : entity.maxs[1]),
+                            entity.origin[2] + (z == 0 ? entity.mins[2] : entity.maxs[2])
+                        };
+                        clip[corner++] = TransformPoint(point, matrix);
+                    }
+                }
             }
-            if (b.w < nearW) {
-                const float t = (nearW - b.w) / (a.w - b.w);
-                b = Interpolate(b, a, t);
+
+            LONG left = std::numeric_limits<LONG>::max();
+            LONG top = std::numeric_limits<LONG>::max();
+            LONG right = std::numeric_limits<LONG>::min();
+            LONG bottom = std::numeric_limits<LONG>::min();
+            bool hasPoint = false;
+
+            for (const auto& edge : edges) {
+                ClipPoint a = clip[edge[0]];
+                ClipPoint b = clip[edge[1]];
+
+                if (!std::isfinite(a.w) || !std::isfinite(b.w) ||
+                    !std::isfinite(a.x) || !std::isfinite(a.y) ||
+                    !std::isfinite(b.x) || !std::isfinite(b.y)) continue;
+                if (a.w <= nearW && b.w <= nearW) continue;
+
+                if (a.w <= nearW) {
+                    const double denominator = b.w - a.w;
+                    if (std::abs(denominator) < 1.0e-12) continue;
+                    const double t = std::clamp((nearW - a.w) / denominator, 0.0, 1.0);
+                    a = Interpolate(a, b, t);
+                }
+                if (b.w <= nearW) {
+                    const double denominator = a.w - b.w;
+                    if (std::abs(denominator) < 1.0e-12) continue;
+                    const double t = std::clamp((nearW - b.w) / denominator, 0.0, 1.0);
+                    b = Interpolate(b, a, t);
+                }
+
+                POINT screenA{};
+                POINT screenB{};
+                if (!ToScreen(a, width, height, screenA) || !ToScreen(b, width, height, screenB)) continue;
+                if (marker.edgeCount + 2 > marker.edges.size()) break;
+
+                marker.edges[marker.edgeCount++] = screenA;
+                marker.edges[marker.edgeCount++] = screenB;
+
+                left = std::min(left, std::min(screenA.x, screenB.x));
+                top = std::min(top, std::min(screenA.y, screenB.y));
+                right = std::max(right, std::max(screenA.x, screenB.x));
+                bottom = std::max(bottom, std::max(screenA.y, screenB.y));
+                hasPoint = true;
             }
 
-            POINT screenA{};
-            POINT screenB{};
-            if (!ToScreen(a, width, height, screenA) || !ToScreen(b, width, height, screenB)) continue;
-            if (marker.edgeCount + 2 > marker.edges.size()) break;
+            if (!hasPoint || marker.edgeCount < 4) continue;
+            if (right <= left || bottom <= top) continue;
+            if (right - left > width * 4 || bottom - top > height * 4) continue;
+            if (right < 0 || left > width || bottom < 0 || top > height) continue;
 
-            marker.edges[marker.edgeCount++] = screenA;
-            marker.edges[marker.edgeCount++] = screenB;
-
-            left = std::min(left, std::min(screenA.x, screenB.x));
-            top = std::min(top, std::min(screenA.y, screenB.y));
-            right = std::max(right, std::max(screenA.x, screenB.x));
-            bottom = std::max(bottom, std::max(screenA.y, screenB.y));
-            hasPoint = true;
+            marker.bounds = {left, top, right, bottom};
+            marker.use2D = false;
+            marker.showLabel = right - left >= 18 && bottom - top >= 14;
         }
-
-        if (!hasPoint || marker.edgeCount < 4) continue;
-        if (right <= left || bottom <= top) continue;
-        if (right - left < 1 || bottom - top < 2) continue;
-        if (right - left > width * 4 || bottom - top > height * 4) continue;
-        if (right < 0 || left > width || bottom < 0 || top > height) continue;
-
-        marker.bounds = {left, top, right, bottom};
 
         std::wstring details;
         if (entity.hasHealth) {
@@ -1069,16 +1136,8 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
         } else {
             details = L"HP —";
         }
-
-        if (entity.hasArmor) {
-            details += L"  |  ARM " + std::to_wstring(entity.armor);
-        }
-
-        if (!entity.weapon.empty()) {
-            details += L"  |  ";
-            details += entity.weapon;
-        }
-
+        if (entity.hasArmor) details += L"  |  ARM " + std::to_wstring(entity.armor);
+        if (!entity.weapon.empty()) details += L"  |  " + entity.weapon;
         marker.details = std::move(details);
         markers.push_back(std::move(marker));
     }
