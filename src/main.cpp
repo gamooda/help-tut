@@ -16,6 +16,7 @@
 #include <utility>
 #include <commctrl.h>
 #include <fstream>
+#include <cctype>
 #include <iterator>
 
 namespace {
@@ -164,6 +165,8 @@ void OverlayWorker() {
     auto metricsWindowStart = clock::now();
     std::uint64_t matrixTicks = 0;
     std::uint64_t markerTicks = 0;
+    double matrixRate = 0.0;
+    double markerRate = 0.0;
     bool wasPaused = false;
     std::vector<CachedNpc> cachedEntities;
     ScanStats scanStats{};
@@ -216,7 +219,7 @@ void OverlayWorker() {
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
                 scanStats.matrixAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - matrixReadTime).count();
-                scanStats.drawAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - projectionStart).count();
+                scanStats.drawAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - tickStart).count();
 
                 std::lock_guard<std::mutex> lock(g_markersMutex);
                 g_latestMarkers = std::move(markers);
@@ -242,8 +245,8 @@ void OverlayWorker() {
         const auto metricsNow = clock::now();
         const double metricsSeconds = std::chrono::duration<double>(metricsNow - metricsWindowStart).count();
         if (metricsSeconds >= 1.0) {
-            scanStats.matrixTicksPerSecond = static_cast<double>(matrixTicks) / metricsSeconds;
-            scanStats.markerTicksPerSecond = static_cast<double>(markerTicks) / metricsSeconds;
+            matrixRate = static_cast<double>(matrixTicks) / metricsSeconds;
+            markerRate = static_cast<double>(markerTicks) / metricsSeconds;
             matrixTicks = 0;
             markerTicks = 0;
             metricsWindowStart = metricsNow;
@@ -251,8 +254,8 @@ void OverlayWorker() {
 
         {
             std::lock_guard<std::mutex> lock(g_markersMutex);
-            g_latestScanStats.matrixTicksPerSecond = scanStats.matrixTicksPerSecond;
-            g_latestScanStats.markerTicksPerSecond = scanStats.markerTicksPerSecond;
+            g_latestScanStats.matrixTicksPerSecond = matrixRate;
+            g_latestScanStats.markerTicksPerSecond = markerRate;
             g_latestScanStats.matrixAgeMs = scanStats.matrixAgeMs;
             g_latestScanStats.drawAgeMs = scanStats.drawAgeMs;
             g_latestScanStats.healthOffset = scanStats.healthOffset;
@@ -461,12 +464,7 @@ void UpdateOverlay() {
         UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, show, SelectedBoxStyle());
     }
 
-    if (stats.matrixValid && markers.empty()) {
-        SetWindowTextW(g_offsetStatus, L"Game view active | waiting for supported live NPCs");
-    } else if (stats.matrixValid && !markers.empty()) {
-        SetWindowTextW(g_offsetStatus, L"NPC overlay active inside the Synergy window");
-    }
-
+    SetWindowTextW(g_offsetStatus, L"Overlay active");
     SetScanStatus(stats);
 }
 
