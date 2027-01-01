@@ -19,6 +19,7 @@
 #include <fstream>
 #include <cctype>
 #include <iterator>
+#include <memory>
 
 namespace {
 constexpr int ID_EXIT = 1004;
@@ -57,9 +58,24 @@ std::atomic_int g_boxStyleSelection{1};
 std::atomic_int g_overlayWidth{0};
 std::atomic_int g_overlayHeight{0};
 std::thread g_worker;
-std::mutex g_markersMutex;
-std::vector<EntityMarker> g_latestMarkers;
-ScanStats g_latestScanStats;
+struct FrameSnapshot {
+    std::vector<EntityMarker> markers;
+    ScanStats stats;
+};
+
+struct OverlayFrame {
+    RECT bounds{};
+    std::shared_ptr<const FrameSnapshot> snapshot;
+    bool visible = false;
+    BoxStyle style = BoxStyle::ThreeD;
+    std::uint64_t sequence = 0;
+};
+
+std::atomic<std::shared_ptr<const FrameSnapshot>> g_frameSnapshot;
+std::atomic<std::shared_ptr<const OverlayFrame>> g_renderFrame;
+std::atomic_bool g_renderStop{true};
+std::thread g_renderThread;
+std::uint64_t g_renderSequence = 0;
 std::wstring g_lastScanStatus;
 std::chrono::steady_clock::time_point g_nextAttachTry{};
 std::chrono::steady_clock::time_point g_nextWindowRefresh{};
@@ -74,6 +90,48 @@ std::wstring ExecutableDirectory() {
 
 BoxStyle SelectedBoxStyle() {
     return g_boxStyleSelection.load() == 0 ? BoxStyle::TwoD : BoxStyle::ThreeD;
+}
+
+void PublishSnapshot(std::vector<EntityMarker> markers, const ScanStats& stats) {
+    auto snapshot = std::make_shared<FrameSnapshot>();
+    snapshot->markers = std::move(markers);
+    snapshot->stats = stats;
+    g_frameSnapshot.store(std::move(snapshot), std::memory_order_release);
+}
+
+void PublishRenderFrame(const RECT& bounds, bool visible, std::shared_ptr<const FrameSnapshot> snapshot) {
+    auto frame = std::make_shared<OverlayFrame>();
+    frame->bounds = bounds;
+    frame->visible = visible;
+    frame->snapshot = std::move(snapshot);
+    frame->style = SelectedBoxStyle();
+    frame->sequence = ++g_renderSequence;
+    g_renderFrame.store(std::move(frame), std::memory_order_release);
+}
+
+void OverlayRenderThread() {
+    std::uint64_t lastSequence = 0;
+    while (!g_renderStop.load(std::memory_order_acquire)) {
+        auto frame = g_renderFrame.load(std::memory_order_acquire);
+        if (frame && frame->sequence != lastSequence && g_overlayWindow) {
+            static const std::vector<EntityMarker> emptyMarkers;
+            const auto& markers = frame->snapshot ? frame->snapshot->markers : emptyMarkers;
+            UpdateOverlayWindow(g_overlayWindow, frame->bounds, markers, frame->visible, frame->style);
+            lastSequence = frame->sequence;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void StartRenderThread() {
+    if (g_renderThread.joinable()) return;
+    g_renderStop.store(false, std::memory_order_release);
+    g_renderThread = std::thread(OverlayRenderThread);
+}
+
+void StopRenderThread() {
+    g_renderStop.store(true, std::memory_order_release);
+    if (g_renderThread.joinable()) g_renderThread.join();
 }
 
 void SetOverlayStatus() {
@@ -96,13 +154,13 @@ void SetScanStatus(const ScanStats& stats) {
         swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
     } else {
         swprintf_s(text,
-            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | HP off 0x%llX | value %d | hasHealth %d",
+            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | frame %.2f ms | HP off 0x%llX | value %d | hasHealth %d",
             stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.classMatches,
             stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.hostileMatches,
             stats.friendlyMatches, stats.validEntities, stats.projectedEntities,
             stats.clientClasses, stats.netvarHealth, stats.netvarArmor,
             stats.matrixTicksPerSecond, stats.markerTicksPerSecond, stats.matrixAgeMs,
-            stats.drawAgeMs, static_cast<unsigned long long>(stats.healthOffset),
+            stats.drawAgeMs, stats.frameTimeMs, static_cast<unsigned long long>(stats.healthOffset),
             stats.healthSample, stats.healthHasValue ? 1 : 0);
     }
 
@@ -164,6 +222,7 @@ void OverlayWorker() {
     auto nextEntityScan = clock::now();
     auto nextFrame = clock::now();
     auto metricsWindowStart = clock::now();
+    auto previousTickStart = metricsWindowStart;
     std::uint64_t matrixTicks = 0;
     std::uint64_t markerTicks = 0;
     double matrixRate = 0.0;
@@ -175,10 +234,8 @@ void OverlayWorker() {
     while (!g_workerStop.load()) {
         if (g_workerPaused.load()) {
             if (!wasPaused) {
-                std::lock_guard<std::mutex> lock(g_markersMutex);
-                g_latestMarkers.clear();
-                g_latestScanStats.matrixValid = false;
-                g_latestScanStats.projectedEntities = 0;
+                ScanStats pausedStats{};
+                PublishSnapshot({}, pausedStats);
                 wasPaused = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -209,6 +266,7 @@ void OverlayWorker() {
             nextEntityScan = tickStart + std::chrono::milliseconds(500);
         }
 
+        std::vector<EntityMarker> markers;
         if (matrixValid) {
             const int width = g_overlayWidth.load();
             const int height = g_overlayHeight.load();
@@ -216,33 +274,24 @@ void OverlayWorker() {
             if (width > 0 && height > 0) {
                 const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, cachedEntities, scanStats);
                 const auto projectionStart = clock::now();
-                auto markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
+                markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
                 const auto projectionEnd = clock::now();
                 ++markerTicks;
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
                 scanStats.matrixAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - matrixReadTime).count();
                 scanStats.drawAgeMs = std::chrono::duration<double, std::milli>(projectionEnd - tickStart).count();
-
-                std::lock_guard<std::mutex> lock(g_markersMutex);
-                g_latestMarkers = std::move(markers);
-                g_latestScanStats = scanStats;
             } else {
-                std::lock_guard<std::mutex> lock(g_markersMutex);
-                g_latestMarkers.clear();
                 scanStats.matrixValid = true;
                 scanStats.projectedEntities = 0;
                 scanStats.validEntities = 0;
-                g_latestScanStats = scanStats;
             }
         } else {
-            std::lock_guard<std::mutex> lock(g_markersMutex);
-            g_latestMarkers.clear();
             scanStats.matrixValid = false;
             scanStats.projectedEntities = 0;
             scanStats.validEntities = 0;
             scanStats.matrixAgeMs = 0.0;
-            g_latestScanStats = scanStats;
+            scanStats.drawAgeMs = 0.0;
         }
 
         const auto metricsNow = clock::now();
@@ -255,18 +304,11 @@ void OverlayWorker() {
             metricsWindowStart = metricsNow;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(g_markersMutex);
-            g_latestScanStats.matrixTicksPerSecond = matrixRate;
-            g_latestScanStats.markerTicksPerSecond = markerRate;
-            g_latestScanStats.matrixAgeMs = scanStats.matrixAgeMs;
-            g_latestScanStats.drawAgeMs = scanStats.drawAgeMs;
-            g_latestScanStats.healthOffset = scanStats.healthOffset;
-            g_latestScanStats.healthSample = scanStats.healthSample;
-            g_latestScanStats.healthReadCount = scanStats.healthReadCount;
-            g_latestScanStats.healthSampleSet = scanStats.healthSampleSet;
-            g_latestScanStats.healthHasValue = scanStats.healthHasValue;
-        }
+        scanStats.matrixTicksPerSecond = matrixRate;
+        scanStats.markerTicksPerSecond = markerRate;
+        scanStats.frameTimeMs = std::chrono::duration<double, std::milli>(tickStart - previousTickStart).count();
+        previousTickStart = tickStart;
+        PublishSnapshot(std::move(markers), scanStats);
 
         const auto afterWork = clock::now();
         nextFrame += std::chrono::milliseconds(4);
@@ -278,11 +320,7 @@ void OverlayWorker() {
 void StartWorker() {
     if (g_overlayRunning || !g_process.handle) return;
 
-    {
-        std::lock_guard<std::mutex> lock(g_markersMutex);
-        g_latestMarkers.clear();
-        g_latestScanStats = {};
-    }
+    PublishSnapshot({}, ScanStats{});
 
     g_overlayRunning = true;
     g_overlayVisible = true;
@@ -297,11 +335,7 @@ void StopWorker() {
     if (g_worker.joinable()) g_worker.join();
     g_overlayRunning = false;
 
-    {
-        std::lock_guard<std::mutex> lock(g_markersMutex);
-        g_latestMarkers.clear();
-        g_latestScanStats = {};
-    }
+    PublishSnapshot({}, ScanStats{});
 
     g_lastScanStatus.clear();
     if (g_overlayWindow) ShowWindow(g_overlayWindow, SW_HIDE);
@@ -411,7 +445,8 @@ void UpdateOverlay() {
     if (!gameForeground) {
         g_overlayWidth.store(0);
         g_overlayHeight.store(0);
-        if (g_overlayWindow && IsWindowVisible(g_overlayWindow)) ShowWindow(g_overlayWindow, SW_HIDE);
+        auto hiddenSnapshot = g_frameSnapshot.load(std::memory_order_acquire);
+        if (g_overlayWindow) PublishRenderFrame(RECT{}, false, std::move(hiddenSnapshot));
 
         if (pauseState == PauseState::GameMinimized) {
             SetWindowTextW(g_offsetStatus, L"Paused: game minimized");
@@ -420,12 +455,9 @@ void UpdateOverlay() {
         }
         g_gameWasForeground = false;
 
-        ScanStats stats;
-        {
-            std::lock_guard<std::mutex> lock(g_markersMutex);
-            stats = g_latestScanStats;
-        }
-        SetScanStatus(stats);
+        auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
+        SetScanStatus(snapshot ? snapshot->stats : ScanStats{});
+        PublishRenderFrame(RECT{}, false, std::move(snapshot));
         return;
     }
 
@@ -447,25 +479,18 @@ void UpdateOverlay() {
     g_overlayWidth.store(width);
     g_overlayHeight.store(height);
 
-    std::vector<EntityMarker> markers;
-    ScanStats stats;
-    {
-        std::lock_guard<std::mutex> lock(g_markersMutex);
-        markers = g_latestMarkers;
-        stats = g_latestScanStats;
-    }
-
-    const bool show = g_overlayVisible && stats.matrixValid && !markers.empty();
+    auto snapshot = g_frameSnapshot.load(std::memory_order_acquire);
+    const ScanStats stats = snapshot ? snapshot->stats : ScanStats{};
+    const bool show = g_overlayVisible && stats.matrixValid && snapshot && !snapshot->markers.empty();
     if (show && !g_overlayWindow) {
         if (!CreateOverlayWindow(g_instance, g_overlayWindow)) {
             SetWindowTextW(g_offsetStatus, L"Unable to create the transparent game overlay");
             return;
         }
+        StartRenderThread();
     }
 
-    if (g_overlayWindow) {
-        UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, show, SelectedBoxStyle());
-    }
+    if (g_overlayWindow) PublishRenderFrame(screenBounds, show, std::move(snapshot));
 
     SetWindowTextW(g_offsetStatus, L"Overlay active");
     SetScanStatus(stats);
@@ -561,6 +586,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
         KillTimer(window, ID_TIMER);
         UnregisterHotKey(window, HOTKEY_ID);
         StopWorker();
+        StopRenderThread();
         CloseProcess(g_process);
         if (g_overlayWindow) DestroyWindow(g_overlayWindow);
         PostQuitMessage(0);
