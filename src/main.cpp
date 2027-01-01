@@ -157,15 +157,15 @@ void CreateControls(HWND window) {
     g_gameStatus = CreateWindowExW(0, L"STATIC", L"Game: not found", WS_CHILD | WS_VISIBLE, 24, 62, 470, 24, window, nullptr, g_instance, nullptr);
     g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Offsets not configured", WS_CHILD | WS_VISIBLE, 24, 91, 470, 24, window, nullptr, g_instance, nullptr);
     g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Overlay: stopped | Hotkey: F8", WS_CHILD | WS_VISIBLE, 24, 120, 470, 24, window, nullptr, g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Find synergy.exe", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(ID_FIND), g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 164, 130, 34, window, reinterpret_cast<HMENU>(ID_START), g_instance, nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 164, 130, 34, window, reinterpret_cast<HMENU>(ID_STOP), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Find synergy.exe", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 24, 164, 145, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FIND)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Start overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_START)), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Stop overlay", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 164, 130, 34, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_STOP)), g_instance, nullptr);
     CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 226, 110, 24, window, nullptr, g_instance, nullptr);
-    g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 221, 120, 150, window, reinterpret_cast<HMENU>(ID_HOTKEY), g_instance, nullptr);
+    g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 140, 221, 120, 150, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
     SendMessageW(g_hotkeyCombo, CB_SETCURSEL, 0, 0);
-    CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 365, 276, 85, 32, window, reinterpret_cast<HMENU>(ID_EXIT), g_instance, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 365, 276, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
 }
 
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
