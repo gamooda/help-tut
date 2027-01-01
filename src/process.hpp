@@ -10,8 +10,11 @@
 
 struct EntityMarker {
     RECT bounds{};
+    std::array<POINT, 24> edges{};
+    std::uint8_t edgeCount = 0;
     std::wstring name;
     std::wstring details;
+    bool friendly = false;
 };
 
 struct WorldNpc {
@@ -26,6 +29,21 @@ struct WorldNpc {
     bool hasHealth = false;
     bool hasMaxHealth = false;
     bool hasArmor = false;
+    bool friendly = false;
+};
+
+struct ScanStats {
+    std::int32_t highestIndex = -1;
+    std::int32_t slotsRead = 0;
+    std::int32_t nonNullPointers = 0;
+    std::int32_t moduleVtables = 0;
+    std::int32_t hostileMatches = 0;
+    std::int32_t friendlyMatches = 0;
+    std::int32_t validEntities = 0;
+    std::int32_t projectedEntities = 0;
+    bool indexRead = false;
+    bool entityListRead = false;
+    bool matrixValid = false;
 };
 
 struct ProcessState {
@@ -44,5 +62,5 @@ DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
 bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]);
-std::vector<WorldNpc> ReadHostileNpcs(const ProcessState& state, const Config& config);
+std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats);
 std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height);
