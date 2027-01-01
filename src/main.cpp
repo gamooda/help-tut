@@ -47,20 +47,18 @@ void SetOverlayStatus() {
 
 void FindGame() {
     if (!AttachProcess(g_process, g_config)) {
-        SetWindowTextW(g_gameStatus, L"Game client process not found or access denied");
+        SetWindowTextW(g_gameStatus, L"Synergy client/engine modules not found or access denied");
         return;
     }
     wchar_t text[160]{};
-    swprintf_s(text, L"Synergy client found | PID %lu | %s", g_process.processId, g_process.targetPointerSize == 8 ? L"x64" : L"x86");
+    swprintf_s(text, L"Synergy x86 client found | PID %lu", g_process.processId);
     SetWindowTextW(g_gameStatus, text);
-    if (g_process.moduleBase == 0) {
-        std::wstring module = L"Module not found: ";
-        module += g_config.moduleName;
-        SetWindowTextW(g_offsetStatus, module.c_str());
+    if (!g_process.layoutValidated) {
+        SetWindowTextW(g_offsetStatus, L"DLL layout mismatch: unsupported game build");
     } else if (!g_offsetsReady) {
         SetWindowTextW(g_offsetStatus, L"Offsets not configured");
     } else {
-        SetWindowTextW(g_offsetStatus, L"Offsets configured");
+        SetWindowTextW(g_offsetStatus, L"DLL offsets verified | waiting for view");
     }
 }
 
@@ -76,16 +74,12 @@ void StopOverlay() {
 void StartOverlay() {
     if (!g_process.handle) FindGame();
     if (!g_process.handle) return;
-    if (g_process.moduleBase == 0) {
-        SetWindowTextW(g_offsetStatus, L"Synergy client module was not found in the selected process");
-        return;
-    }
     if (!g_offsetsReady) {
         SetWindowTextW(g_offsetStatus, L"Offsets not configured");
         return;
     }
-    if (!g_process.offsetsResolved) {
-        SetWindowTextW(g_offsetStatus, L"Could not resolve configured offsets or signatures");
+    if (!g_process.layoutValidated) {
+        SetWindowTextW(g_offsetStatus, L"DLL layout mismatch: unsupported game build");
         return;
     }
     if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) {
