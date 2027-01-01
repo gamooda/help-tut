@@ -94,6 +94,5 @@ bool OffsetsConfigured(const Config& config) {
            config.npcFlagMask != 0 &&
            config.originOffset != 0 &&
            config.maxEntities > 0 &&
-           config.entityStride > 0 &&
-           (config.pointerSize == 4 || config.pointerSize == 8);
+           config.entityStride > 0;
 }
