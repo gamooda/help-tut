@@ -125,6 +125,7 @@ bool OffsetsConfigured(const Config& config) {
            config.collisionMinsOffset != 0 &&
            config.collisionMaxsOffset != 0 &&
            config.healthOffset != 0 &&
+           config.maxHealthOffset != 0 &&
            config.activeWeaponOffset != 0 &&
            config.engineViewRootRva != 0 &&
            config.viewRootExpectedMethodRva != 0 &&
