@@ -15,16 +15,16 @@ struct EntityMarker {
 struct ProcessState {
     HANDLE handle = nullptr;
     DWORD processId = 0;
-    std::uintptr_t moduleBase = 0;
-    std::uint32_t moduleSize = 0;
+    std::uintptr_t clientBase = 0;
+    std::uint32_t clientSize = 0;
+    std::uintptr_t engineBase = 0;
+    std::uint32_t engineSize = 0;
     HWND gameWindow = nullptr;
-    std::uintptr_t resolvedEntityListOffset = 0;
-    std::uintptr_t resolvedViewMatrixOffset = 0;
-    bool offsetsResolved = false;
     std::uint32_t targetPointerSize = 0;
+    bool layoutValidated = false;
 };
 
-DWORD FindSynergyProcess(const std::wstring& moduleName);
+DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
 std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config& config, int width, int height);
