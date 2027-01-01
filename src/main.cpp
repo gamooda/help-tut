@@ -655,15 +655,67 @@ void UpdateInternalUi(bool pollModule) {
         g_internalLoaded = IsInternalLoaded(g_process.processId);
         if (!g_internalLoaded) g_internalReady = false;
     }
+
+    InternalDiagnostics diagnostics{};
+    const bool diagnosticsAvailable = g_internalLoaded &&
+        GetInternalDiagnostics(g_process.processId, g_internalDllPath, diagnostics);
+    if (diagnosticsAvailable) g_internalReady = diagnostics.hookInstalled != 0;
+
     const bool gameFound = g_process.handle && g_process.processId != 0;
     if (g_injectButton) EnableWindow(g_injectButton, g_internalMode && gameFound && !g_internalLoaded);
     if (g_unloadButton) EnableWindow(g_unloadButton, g_internalMode && gameFound && g_internalLoaded);
+
     if (g_internalStatus) {
         const std::wstring game = gameFound ? L"Game: detected" : L"Game: not detected";
-        const std::wstring module = g_internalLoaded ?
-            (g_internalReady ? L"Internal module: loaded and ready" : L"Internal module: loaded") :
-            L"Internal module: not loaded";
-        const std::wstring status = game + L" | " + module;
+        const std::wstring module = !g_internalLoaded ? L"Internal: unloaded" :
+            (diagnosticsAvailable && diagnostics.hookInstalled ? L"Internal: hooked" : L"Internal: loaded / unhooked");
+        std::wstring status = game + L" | " + module;
+
+        if (g_internalLoaded) {
+            if (diagnosticsAvailable) {
+                wchar_t details[768]{};
+                const wchar_t* d3d9ex = diagnostics.d3d9exDetected ? L"yes" : L"no";
+                const wchar_t* matrix = diagnostics.matrixValid ? L"valid" : L"invalid";
+                const wchar_t* lastError = L"none";
+                if (diagnostics.lastError >= 100) {
+                    const DWORD stage = diagnostics.lastError - 100;
+                    switch (stage) {
+                        case 1: lastError = L"process/engine base"; break;
+                        case 2: lastError = L"engineViewRoot RVA read"; break;
+                        case 3: lastError = L"view object vtable"; break;
+                        case 4: lastError = L"view vtable method read"; break;
+                        case 5: lastError = L"view vtable signature mismatch"; break;
+                        case 6: lastError = L"viewCount/viewArray RVA"; break;
+                        case 7: lastError = L"matrix contents invalid"; break;
+                        default: lastError = L"matrix error"; break;
+                    }
+                } else if (diagnostics.lastError == 11) lastError = L"self attach failed";
+                else if (diagnostics.lastError == 20) lastError = L"entity scan incomplete";
+                else if (diagnostics.lastError == 30) lastError = L"game window client area";
+                else if (diagnostics.lastError == 31) lastError = L"game window not found";
+                else if (diagnostics.lastError == 90) lastError = L"hook restore failed";
+                else if (diagnostics.lastError == 1) lastError = L"d3d9.dll not found";
+                else if (diagnostics.lastError == 2) lastError = L"D3D9 factory hook failed";
+
+                swprintf_s(details,
+                    L"Present %lu | EndScene %lu | Devices %lu | D3D9Ex %s | Reset %lu\nView %s @ 0x%08lX | engine RVA 0x%08lX | entities %lu | scan %s\nLast error: %s (%lu) | matrix stage %lu | device lost %lu",
+                    static_cast<unsigned long>(diagnostics.presentCalls),
+                    static_cast<unsigned long>(diagnostics.endSceneCalls),
+                    static_cast<unsigned long>(diagnostics.deviceCreated), d3d9ex,
+                    static_cast<unsigned long>(diagnostics.resetCalls), matrix,
+                    static_cast<unsigned long>(diagnostics.matrixAddress),
+                    static_cast<unsigned long>(diagnostics.matrixRva),
+                    static_cast<unsigned long>(diagnostics.entityCount),
+                    diagnostics.scanComplete ? L"complete" : L"pending",
+                    lastError, static_cast<unsigned long>(diagnostics.lastError),
+                    static_cast<unsigned long>(diagnostics.matrixFailureStage),
+                    static_cast<unsigned long>(diagnostics.deviceLost));
+                status += L"\n";
+                status += details;
+            } else {
+                status += L"\nInternal diagnostics are not available";
+            }
+        }
         SetWindowTextW(g_internalStatus, status.c_str());
     }
 }
