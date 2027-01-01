@@ -18,6 +18,26 @@ struct EntityMarker {
     bool friendly = false;
 };
 
+struct NetvarOffsets {
+    std::uint64_t health = 0;
+    std::uint64_t maxHealth = 0;
+    std::uint64_t armor = 0;
+    std::uint64_t lifeState = 0;
+    std::uint64_t team = 0;
+    std::uint64_t activeWeapon = 0;
+};
+
+struct CachedNpc {
+    std::uintptr_t identity = 0;
+    std::uint64_t vtableRva = 0;
+    std::string className;
+    std::wstring name;
+    std::wstring weapon;
+    NetvarOffsets netvars;
+    std::int32_t team = -1;
+    bool friendly = false;
+};
+
 struct WorldNpc {
     std::uintptr_t identity = 0;
     std::array<float, 3> origin{};
@@ -26,8 +46,12 @@ struct WorldNpc {
     std::wstring name;
     std::wstring weapon;
     std::int32_t health = 0;
+    std::int32_t maxHealth = 0;
+    std::int32_t armor = 0;
     std::int32_t team = 0;
     bool hasHealth = false;
+    bool hasMaxHealth = false;
+    bool hasArmor = false;
     bool friendly = false;
 };
 
@@ -36,10 +60,17 @@ struct ScanStats {
     std::int32_t slotsRead = 0;
     std::int32_t nonNullPointers = 0;
     std::int32_t moduleVtables = 0;
+    std::int32_t classMatches = 0;
+    std::int32_t teamMatches = 0;
+    std::int32_t lifeStatePassed = 0;
+    std::int32_t bboxPassed = 0;
     std::int32_t hostileMatches = 0;
     std::int32_t friendlyMatches = 0;
     std::int32_t validEntities = 0;
     std::int32_t projectedEntities = 0;
+    std::int32_t clientClasses = 0;
+    std::int32_t netvarHealth = 0;
+    std::int32_t netvarArmor = 0;
     bool indexRead = false;
     bool entityListRead = false;
     bool matrixValid = false;
@@ -62,5 +93,6 @@ DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
 bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]);
-std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats);
+std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats);
+std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Config& config, const std::vector<CachedNpc>& cached, ScanStats& stats);
 std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height);
