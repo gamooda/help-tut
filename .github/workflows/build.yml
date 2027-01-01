@@ -72,10 +72,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
-          if ($releases -notcontains "v0.1.8") {
-            gh release create v0.1.8 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.8" --notes "Restore conservative hostile NPC filtering and class labels, return entity scans to 4 Hz, and retain small distant NPC boxes. Unverified player-only health offsets remain disabled."
+          if ($releases -notcontains "v0.1.9") {
+            gh release create v0.1.9 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.9" --notes "Refresh cached NPC positions and the view matrix at 125 Hz, parse ClientClass/RecvTable netvars, classify hostile network classes and team 2, add double-read matrix validation and Per-Monitor V2 DPI awareness."
           } else {
-            gh release upload v0.1.8 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --clobber
+            gh release upload v0.1.9 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --clobber
           }
 
       - name: Publish tagged GitHub Release
