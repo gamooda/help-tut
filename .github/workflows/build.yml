@@ -68,8 +68,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
-          if ($releases -notcontains "v0.1.1") {
-            gh release create v0.1.1 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.1" --notes "Updated offsets and entity discovery for the supplied 32-bit Synergy DLL build."
+          if ($releases -notcontains "v0.1.2") {
+            gh release create v0.1.2 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.2" --notes "Optimized external overlay with asynchronous entity reads, hostile NPC filtering, collision-based boxes, health and weapon labels."
           }
 
       - name: Publish tagged GitHub Release
