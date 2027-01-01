@@ -282,6 +282,10 @@ bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]
 }
 }
 
+HWND FindSynergyWindow(DWORD processId) {
+    return FindWindowForProcess(processId);
+}
+
 DWORD FindSynergyProcess(const Config& config) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
