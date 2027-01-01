@@ -67,7 +67,7 @@ jobs:
             $process.Refresh()
             if ($process.MainWindowTitle -ne "SynergyOverlay | Internal") { throw "Internal mode selection did not work." }
             [void][Win32Smoke]::SendMessage($combo, 0x014E, [IntPtr]0, [IntPtr]::Zero)
-            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr]1012, $combo)
+            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr](0x00010000 -bor 1012), $combo)
             Start-Sleep -Milliseconds 250
             $process.Refresh()
             if ($process.MainWindowTitle -ne "SynergyOverlay | External") { throw "External mode selection did not work." }
