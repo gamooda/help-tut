@@ -67,6 +67,14 @@ std::atomic_ulong g_deviceCreated{0};
 std::atomic_ulong g_d3d9ExDetected{0};
 std::atomic_ulong g_resetCalls{0};
 std::atomic_ulong g_entityCount{0};
+std::atomic_ulong g_clientBaseDiagnostic{0};
+std::atomic_ulong g_engineBaseDiagnostic{0};
+std::atomic_ulong g_engineViewRootRva{0};
+std::atomic_ulong g_viewRootCheckOffset{0};
+std::atomic_ulong g_viewRootExpectedMethodRva{0};
+std::atomic_ulong g_viewCountOffset{0};
+std::atomic_ulong g_viewArrayPointerOffset{0};
+std::atomic_ulong g_viewSingleMatrixOffset{0};
 std::atomic_ulong g_lastError{0};
 std::atomic_ulong g_matrixFailureStage{0};
 std::atomic_ulong g_matrixAddress{0};
@@ -671,7 +679,14 @@ void InternalWorker() {
         return;
     }
 
-    g_sharedSettingsMapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kInternalSettingsMappingName);
+    g_engineViewRootRva.store(static_cast<std::uint32_t>(config.engineViewRootRva), std::memory_order_release);
+    g_viewRootCheckOffset.store(static_cast<std::uint32_t>(config.viewRootVtableCheckOffset), std::memory_order_release);
+    g_viewRootExpectedMethodRva.store(static_cast<std::uint32_t>(config.viewRootExpectedMethodRva), std::memory_order_release);
+    g_viewCountOffset.store(static_cast<std::uint32_t>(config.viewCountOffset), std::memory_order_release);
+    g_viewArrayPointerOffset.store(static_cast<std::uint32_t>(config.viewArrayPointerOffset), std::memory_order_release);
+    g_viewSingleMatrixOffset.store(static_cast<std::uint32_t>(config.viewSingleMatrixOffset), std::memory_order_release);
+
+    g_sharedSettingsMapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kInternalSettingsMappingName);
     if (g_sharedSettingsMapping) {
         g_sharedSettings = static_cast<InternalSharedSettings*>(
             MapViewOfFile(g_sharedSettingsMapping, FILE_MAP_READ, 0, 0, sizeof(InternalSharedSettings)));
@@ -697,6 +712,8 @@ void InternalWorker() {
         if (!g_process.handle) {
             if (now >= nextAttach) {
                 if (AttachCurrentProcess(g_process, config)) {
+                    g_clientBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.clientBase), std::memory_order_release);
+                    g_engineBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.engineBase), std::memory_order_release);
                     nextScan = std::chrono::steady_clock::time_point{};
                     g_lastError.store(0, std::memory_order_release);
                 } else {
@@ -709,6 +726,7 @@ void InternalWorker() {
         }
 
         if (now >= nextScan) {
+            g_scanComplete.store(false, std::memory_order_release);
             ScanStats freshStats{};
             const auto scanStart = std::chrono::steady_clock::now();
             auto freshCache = ScanNpcEntities(g_process, config, config.showFriendlyNpc, freshStats);
@@ -833,12 +851,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalGetDiagnostics(LPVO
     diagnostics.entityCount = static_cast<std::uint32_t>(g_entityCount.load(std::memory_order_acquire));
     diagnostics.matrixFailureStage = static_cast<std::uint32_t>(g_matrixFailureStage.load(std::memory_order_acquire));
     diagnostics.lastError = static_cast<std::uint32_t>(g_lastError.load(std::memory_order_acquire));
-    diagnostics.clientBase = static_cast<std::uint32_t>(g_process.clientBase);
-    diagnostics.engineBase = static_cast<std::uint32_t>(g_process.engineBase);
+    diagnostics.clientBase = static_cast<std::uint32_t>(g_clientBaseDiagnostic.load(std::memory_order_acquire));
+    diagnostics.engineBase = static_cast<std::uint32_t>(g_engineBaseDiagnostic.load(std::memory_order_acquire));
     diagnostics.matrixAddress = static_cast<std::uint32_t>(g_matrixAddress.load(std::memory_order_acquire));
     diagnostics.matrixRva = static_cast<std::uint32_t>(g_matrixRva.load(std::memory_order_acquire));
     diagnostics.scanComplete = g_scanComplete.load(std::memory_order_acquire) ? 1 : 0;
     diagnostics.deviceLost = g_deviceLost.load(std::memory_order_acquire) ? 1 : 0;
+    diagnostics.engineViewRootRva = static_cast<std::uint32_t>(g_engineViewRootRva.load(std::memory_order_acquire));
+    diagnostics.viewRootCheckOffset = static_cast<std::uint32_t>(g_viewRootCheckOffset.load(std::memory_order_acquire));
+    diagnostics.viewRootExpectedMethodRva = static_cast<std::uint32_t>(g_viewRootExpectedMethodRva.load(std::memory_order_acquire));
+    diagnostics.viewCountOffset = static_cast<std::uint32_t>(g_viewCountOffset.load(std::memory_order_acquire));
+    diagnostics.viewArrayPointerOffset = static_cast<std::uint32_t>(g_viewArrayPointerOffset.load(std::memory_order_acquire));
+    diagnostics.viewSingleMatrixOffset = static_cast<std::uint32_t>(g_viewSingleMatrixOffset.load(std::memory_order_acquire));
     __try {
         *static_cast<InternalDiagnostics*>(output) = diagnostics;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
