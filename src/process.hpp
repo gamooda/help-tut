@@ -22,8 +22,10 @@ struct WorldNpc {
     std::wstring weapon;
     std::int32_t health = 0;
     std::int32_t maxHealth = 0;
+    std::int32_t armor = 0;
     bool hasHealth = false;
     bool hasMaxHealth = false;
+    bool hasArmor = false;
 };
 
 struct ProcessState {
