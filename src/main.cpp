@@ -11,6 +11,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 namespace {
 constexpr int ID_FIND = 1001;
@@ -60,6 +61,7 @@ void SetOverlayStatus() {
 void OverlayWorker() {
     using clock = std::chrono::steady_clock;
     auto nextEntityRead = clock::now();
+    auto nextFrame = clock::now();
     std::vector<WorldNpc> entities;
 
     while (!g_workerStop.load()) {
@@ -67,7 +69,7 @@ void OverlayWorker() {
 
         if (loopStart >= nextEntityRead) {
             entities = ReadHostileNpcs(g_process, g_config);
-            nextEntityRead = loopStart + std::chrono::milliseconds(100);
+            nextEntityRead = loopStart + std::chrono::milliseconds(250);
         }
 
         const int width = g_overlayWidth.load();
@@ -81,10 +83,19 @@ void OverlayWorker() {
                     std::lock_guard<std::mutex> lock(g_markersMutex);
                     g_latestMarkers = std::move(markers);
                 }
+            } else {
+                std::lock_guard<std::mutex> lock(g_markersMutex);
+                g_latestMarkers.clear();
             }
+        } else {
+            std::lock_guard<std::mutex> lock(g_markersMutex);
+            g_latestMarkers.clear();
         }
 
-        std::this_thread::sleep_until(loopStart + std::chrono::milliseconds(16));
+        nextFrame += std::chrono::milliseconds(16);
+        const auto now = clock::now();
+        if (nextFrame <= now) nextFrame = now + std::chrono::milliseconds(2);
+        std::this_thread::sleep_until(nextFrame);
     }
 }
 
@@ -96,6 +107,8 @@ void StopWorker() {
         g_latestMarkers.clear();
     }
 }
+
+void StopOverlay();
 
 void FindGame() {
     if (g_overlayRunning) StopOverlay();
