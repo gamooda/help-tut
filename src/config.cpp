@@ -65,9 +65,9 @@ std::vector<std::uint64_t> ReadNumberArray(const std::string& json, const std::s
     std::string item;
     while (std::getline(stream, item, ',')) {
         try {
-            const auto first = item.find_first_not_of(" \t\r\n\"");
+            const auto first = item.find_first_not_of(" \\t\\r\\n\\\"");
             if (first == std::string::npos) continue;
-            const auto last = item.find_last_not_of(" \t\r\n\"");
+            const auto last = item.find_last_not_of(" \\t\\r\\n\\\"");
             values.push_back(std::stoull(item.substr(first, last - first + 1), nullptr, 0));
         } catch (...) {
             return {};
@@ -110,6 +110,7 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.viewRecordStride = Number(ReadValue(json, "view_record_stride"), config.viewRecordStride);
     config.viewMatrixArrayAdjustment = SignedNumber(ReadValue(json, "view_matrix_array_adjustment"), config.viewMatrixArrayAdjustment);
     config.hostileNpcVtableRvas = ReadNumberArray(json, "hostile_npc_vtable_rvas");
+    config.friendlyNpcVtableRvas = ReadNumberArray(json, "friendly_npc_vtable_rvas");
     config.weaponVtableRvas = ReadNumberArray(json, "weapon_vtable_rvas");
     config.maxDistance = FloatNumber(ReadValue(json, "max_distance"), config.maxDistance);
     return true;
@@ -135,5 +136,6 @@ bool OffsetsConfigured(const Config& config) {
            config.viewSingleMatrixOffset != 0 &&
            config.viewRecordStride != 0 &&
            !config.hostileNpcVtableRvas.empty() &&
+           !config.friendlyNpcVtableRvas.empty() &&
            !config.weaponVtableRvas.empty();
 }
