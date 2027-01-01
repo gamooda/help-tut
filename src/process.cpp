@@ -534,13 +534,13 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         npc.origin = {origin.x, origin.y, origin.z};
         npc.mins = {mins.x, mins.y, mins.z};
         npc.maxs = {maxs.x, maxs.y, maxs.z};
-        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 2 : team;
+        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 0 : team;
         npc.name = NpcName(vtableRva, displayTeam, weaponVtableRva);
         npc.weapon = std::move(weaponName);
         npc.team = team;
         npc.friendly = friendly;
 
-        if (ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
+        if (config.healthOffset != 0 && ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
             npc.hasHealth = npc.health > 0 && npc.health <= 100000;
         }
 
