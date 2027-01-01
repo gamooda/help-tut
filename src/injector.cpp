@@ -166,7 +166,9 @@ bool Unload(DWORD processId, const std::wstring& dllPath) {
     const auto remoteStop = stopFunction ?
         remoteDll + reinterpret_cast<std::uintptr_t>(stopFunction) -
             reinterpret_cast<std::uintptr_t>(localDll) : 0;
-    bool stopped = remoteStop && RunRemoteThread(process, remoteStop, nullptr, 15000);
+    DWORD stopResult = 0;
+    const bool stopped = remoteStop &&
+        RunRemoteThread(process, remoteStop, nullptr, 15000, &stopResult) && stopResult == 1;
     FreeLibrary(localDll);
 
     const auto remoteFreeLibrary = ResolveRemoteFunction(processId, L"kernel32.dll", "FreeLibrary");
