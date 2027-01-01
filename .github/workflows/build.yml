@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - "**"
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -58,8 +60,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Publish initial GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
+          if ($releases -notcontains "v0.1.0") {
+            gh release create v0.1.0 synergy_overlay.zip --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.1.0" --notes "Initial external overlay educational tool build."
+          }
+
+      - name: Publish tagged GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SynergyOverlay ${{ github.ref_name }}
+          files: synergy_overlay.zip
+          generate_release_notes: true
+          make_latest: true
+
       - name: Commit package to repository
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
