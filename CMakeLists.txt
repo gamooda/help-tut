@@ -29,6 +29,7 @@ target_compile_definitions(SynergyOverlay PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_compile_options(SynergyOverlay PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(SynergyOverlay PRIVATE SynergyShared user32 gdi32 comctl32 winmm gdiplus dwmapi)
 target_link_options(SynergyOverlay PRIVATE /MANIFEST:NO)
+set_property(TARGET SynergyOverlay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 add_library(SynergyInternal SHARED
     src/internal.cpp
