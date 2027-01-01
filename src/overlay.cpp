@@ -7,9 +7,6 @@
 #include <cstring>
 #include <string>
 
-#pragma comment(lib, "gdiplus.lib")
-#pragma comment(lib, "dwmapi.lib")
-
 namespace {
 ULONG_PTR g_gdiplusToken = 0;
 HDC g_surfaceDc = nullptr;
