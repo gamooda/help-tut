@@ -3,13 +3,27 @@
 #include "config.hpp"
 
 #include <windows.h>
+#include <array>
 #include <cstdint>
-#include <vector>
 #include <string>
+#include <vector>
 
 struct EntityMarker {
     RECT bounds{};
-    std::wstring label;
+    std::wstring name;
+    std::wstring details;
+};
+
+struct WorldNpc {
+    std::array<float, 3> origin{};
+    std::array<float, 3> mins{};
+    std::array<float, 3> maxs{};
+    std::wstring name;
+    std::wstring weapon;
+    std::int32_t health = 0;
+    std::int32_t maxHealth = 0;
+    bool hasHealth = false;
+    bool hasMaxHealth = false;
 };
 
 struct ProcessState {
@@ -27,4 +41,6 @@ struct ProcessState {
 DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
-std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config& config, int width, int height);
+bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]);
+std::vector<WorldNpc> ReadHostileNpcs(const ProcessState& state, const Config& config);
+std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height);
