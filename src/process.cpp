@@ -211,7 +211,7 @@ std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config
         Vec3 headPosition{origin.x, origin.y, origin.z + config.npcHeight};
         if (!WorldToScreen(origin, matrix, width, height, feet) || !WorldToScreen(headPosition, matrix, width, height, head)) continue;
 
-        const int boxHeight = std::clamp(std::abs(feet.y - head.y), 12, 240);
+        const int boxHeight = std::clamp(static_cast<int>(std::abs(feet.y - head.y)), 12, 240);
         const int boxWidth = std::clamp(static_cast<int>(boxHeight * 0.42f), 10, 120);
         const int centerX = (feet.x + head.x) / 2;
         RECT bounds{
