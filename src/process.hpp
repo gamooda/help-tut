@@ -82,11 +82,25 @@ struct ScanStats {
     double matrixAgeMs = 0.0;
     double drawAgeMs = 0.0;
     double frameTimeMs = 0.0;
+    double maxTickMs = 0.0;
+    double scanDurationMs = 0.0;
+    double matrixDurationMs = 0.0;
+    double npcReadDurationMs = 0.0;
+    double windowUpdateMs = 0.0;
+    std::uint64_t skippedFrames = 0;
+    std::int32_t spikeOperation = 0;
     bool healthSampleSet = false;
     bool healthHasValue = false;
     bool indexRead = false;
     bool entityListRead = false;
     bool matrixValid = false;
+    bool scanComplete = false;
+};
+
+struct MatrixDiagnostics {
+    std::uintptr_t matrixAddress = 0;
+    std::int32_t failureStage = 0;
+    bool valid = false;
 };
 
 struct ProcessState {
@@ -104,8 +118,9 @@ struct ProcessState {
 HWND FindSynergyWindow(DWORD processId);
 DWORD FindSynergyProcess(const Config& config);
 bool AttachProcess(ProcessState& state, const Config& config);
+bool AttachCurrentProcess(ProcessState& state, const Config& config);
 void CloseProcess(ProcessState& state);
-bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]);
+bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16], MatrixDiagnostics* diagnostics = nullptr);
 std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats);
 std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Config& config, const std::vector<CachedNpc>& cached, ScanStats& stats);
 std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entities, const float matrix[16], int width, int height, float maxDistance);
