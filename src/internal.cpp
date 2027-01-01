@@ -61,6 +61,7 @@ std::atomic_bool g_deviceLost{false};
 std::atomic_bool g_endSceneObserved{false};
 std::atomic_bool g_frameRendered{false};
 std::atomic_ulong g_activeHooks{0};
+std::atomic_ulong g_activeFactoryHooks{0};
 std::atomic_ulong g_presentCalls{0};
 std::atomic_ulong g_endSceneCalls{0};
 std::atomic_ulong g_deviceCreated{0};
@@ -353,42 +354,49 @@ bool PatchFactory(IDirect3D9* d3d, bool isEx) {
 }
 
 IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
+    g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
     const Create9Function original = g_originalCreate9;
     IDirect3D9* result = original ? original(sdkVersion) : nullptr;
-    if (result) PatchFactory(result, false);
+    if (result && !g_stop.load(std::memory_order_acquire)) PatchFactory(result, false);
     LeaveHook();
+    g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return result;
 }
 
 HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
+    g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
     g_d3d9ExDetected.fetch_add(1, std::memory_order_relaxed);
     const Create9ExFunction original = g_originalCreate9Ex;
     const HRESULT status = original ? original(sdkVersion, result) : D3DERR_NOTAVAILABLE;
-    if (SUCCEEDED(status) && result && *result) PatchFactory(*result, true);
+    if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire)) PatchFactory(*result, true);
     LeaveHook();
+    g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return status;
 }
 
 HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE deviceType,
     HWND focusWindow, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters,
     IDirect3DDevice9** device) {
+    g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
     const CreateDeviceFunction original = g_originalCreateDevice;
     const HRESULT status = original ?
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, device) : D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
         g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
-        PatchDevice(*device, false);
+        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, false);
     }
     LeaveHook();
+    g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return status;
 }
 
 HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE deviceType,
     HWND focusWindow, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters,
     D3DDISPLAYMODEEX* fullscreenMode, IDirect3DDevice9Ex** device) {
+    g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
     g_d3d9ExDetected.store(1, std::memory_order_release);
     const CreateDeviceExFunction original = g_originalCreateDeviceEx;
@@ -397,9 +405,10 @@ HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3
         D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
         g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
-        PatchDevice(*device, true);
+        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, true);
     }
     LeaveHook();
+    g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return status;
 }
 
@@ -655,18 +664,20 @@ bool RestorePatches(std::vector<ImportPatch>& patches) {
         DWORD ignored = 0;
         VirtualProtect(iterator->slot, sizeof(void*), previousProtection, &ignored);
     }
-    patches.clear();
+    if (success) patches.clear();
     return success;
 }
 
 bool RemoveHooks() {
     const bool importsRestored = RestorePatches(g_importPatches);
+    while (g_activeFactoryHooks.load(std::memory_order_acquire) != 0) Sleep(1);
     const bool vtablesRestored = RestorePatches(g_vtablePatches);
-    g_hookInstalled.store(false, std::memory_order_release);
+    while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
     if (!vtablesRestored || !importsRestored) {
         g_lastError.store(90, std::memory_order_release);
         return false;
     }
+    g_hookInstalled.store(false, std::memory_order_release);
     if (g_d3d9Module) {
         FreeLibrary(g_d3d9Module);
         g_d3d9Module = nullptr;
@@ -827,7 +838,6 @@ bool StopInternal() {
     g_stop.store(true, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
     const bool hooksRemoved = RemoveHooks();
-    while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
     return hooksRemoved;
@@ -839,7 +849,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalStop(LPVOID) {
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalReady(LPVOID) {
-    return g_ready.load(std::memory_order_acquire) && g_hookInstalled.load(std::memory_order_acquire) ? 1 : 0;
+    return g_ready.load(std::memory_order_acquire) && g_hookInstalled.load(std::memory_order_acquire) &&
+        (g_presentCalls.load(std::memory_order_acquire) != 0 ||
+            g_endSceneCalls.load(std::memory_order_acquire) != 0) ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalGetDiagnostics(LPVOID output) {
