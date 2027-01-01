@@ -35,6 +35,7 @@ struct Config {
     bool internalVisible = true;
     std::int32_t boxStyle = 1;
     std::int32_t hotkey = 0x77;
+    std::int32_t renderMode = 0;
 };
 
 bool LoadConfig(const std::wstring& path, Config& config);
