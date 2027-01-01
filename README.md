@@ -1,6 +1,6 @@
 # SynergyOverlay
 
-SynergyOverlay is an external overlay educational tool for local Synergy gameplay. It is a separate Win32 process. It does not inject code, install hooks, patch game memory, write to the game process, or communicate over the network.
+SynergyOverlay is an external overlay educational tool for local Synergy gameplay. It is a separate Win32 process. It uses read-only process access and a transparent click-through window. It does not inject code, install hooks, patch game memory, write to the game process, or communicate over the network.
 
 ## Build
 
@@ -15,34 +15,52 @@ The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.js
 
 ## Use
 
-1. Start Synergy.
+1. Start the same Synergy build whose DLL files were used to derive the configuration.
 2. Launch `SynergyOverlay.exe`.
-3. Select **Find synergy.exe**.
-4. Configure verified offsets for the exact Synergy build in `config.json`.
+3. Select **Find Synergy game**.
+4. Check that the menu reports **DLL offsets verified**.
 5. Select **Start overlay**. Use F8 or Insert to show or hide the overlay.
 
-The project intentionally ships with zero offsets. It displays **Offsets not configured** and does not attempt entity reads until valid offsets are supplied. No offsets or signatures are guessed.
+The project is configured for the uploaded 32-bit Synergy DLL build. Before reading entity data it validates the client and engine interface vtables and the relevant virtual method addresses. A different game build is rejected instead of being read with stale offsets.
 
-## Configuration
+## Verified client layout
 
-All addresses are module-relative. The configured module must exist in the target process.
+All values below are RVAs relative to the loaded module base, unless identified as an entity-relative field.
 
-- `entity_list_offset`: address of a pointer to the entity array.
-- `view_matrix_offset`: address of the 4x4 world-to-screen matrix.
-- `entity_stride`: byte distance between entity list entries.
-- `entity_pointer_offset`: pointer offset inside each list entry.
-- `npc_flag_offset`: 32-bit field used to identify NPC entries.
-- `npc_flag_mask`: required bits in the NPC field.
-- `origin_offset`: entity-relative address of three consecutive floats (X, Y, Z).
-- `max_entities`: maximum number of entries to inspect.
-- `pointer_size`: target pointer size, either 4 or 8.
-- `npc_height`: world-space height used to construct a simple box.
-- `pattern_scan_enabled`: enables optional exact/wildcard byte scanning.
-- `entity_list_pattern`, `view_matrix_pattern`: space-separated hexadecimal bytes; `??` is a wildcard.
-- Pattern adjustments are signed offsets applied to the matching byte location.
+| Item | Value |
+|---|---:|
+| Client entity-list interface object | `client.dll + 0x8A5314` |
+| Client entity-list vtable | `client.dll + 0x742594` |
+| `GetClientEntity` virtual slot | `3` |
+| `GetClientEntity` implementation | `client.dll + 0x47C5F0` |
+| Entity array start | `client.dll + 0x895304` |
+| Entity entry stride | `0x10` |
+| Highest entity index | `client.dll + 0x8A5338` |
+| Absolute origin field | entity + `0x278` |
 
-The generic entity layout and matrix convention must match the exact game build. Incorrect values can produce no markers or meaningless positions. The application uses `ReadProcessMemory` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only.
+The entity list is read from the client module's array and each entry is checked against the known NPC vtable RVAs extracted from this build's RTTI. The configured classes are `C_AI_BaseNPC`, `C_NPC_AntlionGuard`, `C_NPC_Barnacle`, `C_NPC_Gargantua`, `C_NPC_Manhack`, `C_NPC_Puppet`, and `C_NPC_Vortigaunt`.
+
+## Verified engine view layout
+
+| Item | Value |
+|---|---:|
+| Engine client interface object | `engine.dll + 0x7F8E44` |
+| Engine client vtable | `engine.dll + 0x604414` |
+| `WorldToScreenMatrix` virtual slot | `36` |
+| `WorldToScreenMatrix` implementation | `engine.dll + 0x38F7A0` |
+| View-root global pointer | `engine.dll + 0x6BDB88` |
+| View-root vtable validation offset | `0x34` |
+| Expected view-root method | `engine.dll + 0x390390` |
+| View count field | root + `0xE8` |
+| View array pointer field | root + `0xDC` |
+| Single-view matrix field | root + `0x9C` |
+| View record stride | `0x18C` |
+| Multi-view matrix adjustment | `-0x44` |
+
+## Compatibility and verification
+
+The offsets and vtable RVAs were derived from the supplied `client.dll` and `engine.dll` files. The executable validates selected interface pointers before use. The CI smoke test confirms application startup and menu creation, but it cannot substitute for a live test inside the user's Synergy session. NPC class coverage is limited to the RTTI classes listed above.
 
 ## Safety and scope
 
-The application is intended for local cooperative/PvE learning. It has no PvP features, anti-cheat bypass, stealth features, injection, remote threads, kernel driver, network code, or process-memory write operations.
+The application opens the game process with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It has no process-memory write operations, remote thread creation, DLL injection, hooks, kernel driver, network code, anti-cheat bypass, stealth features, or PvP functionality.
