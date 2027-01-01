@@ -15,57 +15,47 @@ The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.js
 
 ## Use
 
-1. Start the same Synergy build whose DLL files were used to derive the configuration.
+1. Start Synergy.
 2. Launch `SynergyOverlay.exe`.
-3. Select **Find Synergy game**.
-4. Confirm that the game and DLL layout are detected.
-5. Select **Start overlay**.
-6. Use F8 or Insert to show or hide the overlay.
+3. The app detects Synergy automatically and starts its read-only scanner.
+4. The transparent drawing window is created only after a valid in-game camera and supported living NPCs are available.
+5. Use F8 or Insert to show or hide the overlay.
 
-The scanner reads entity-list chunks and falls back to individual pointer reads when a block cannot be read as a whole. It reads only the required entity fields instead of requiring a large contiguous object read. Entity snapshots refresh every 250 ms; the view matrix refreshes independently at approximately 60 Hz.
+There are no Start/Stop controls. If Synergy is not running, the app keeps searching. If the game exits, it detaches and searches again.
 
 ## NPC detection
 
-Hostile types included in the supplied client DLL configuration:
+The scanner uses the client entity list, verified client vtables, life state, and team number:
 
-- AI NPC (generic client base class)
-- Antlion Guard
-- Barnacle
-- Manhack
-- Gargantua
-- Strider
-- Roller Mine
-- Combine Gunship
+- NPCs with life state other than alive are ignored.
+- Synergy team 2 is treated as Combine/hostile.
+- Synergy team 3 is treated as Rebels/friendly and is hidden unless the friendly checkbox is enabled.
+- Known concrete classes are labelled as Barnacle, Antlion Guard, Manhack, Gargantua, Strider, Roller Mine, Combine Gunship, Vortigaunt, Barney, or NPC Puppet.
+- The client represents many human AI entities through the generic `C_AI_BaseNPC` class. Those are classified using the replicated team and active weapon: Combine Soldier, Combine Shotgunner, Metrocop, Rebel Soldier, or Citizen. When neither team nor weapon data is sufficient, the entity is not forced into the hostile list.
 
-Friendly types included in the optional checkbox:
-
-- Vortigaunt
-- Barney
-- NPC Puppet
-
-The supplied client DLL does not expose a unique client RTTI class for every server NPC type. In particular, some entities use the generic AI base class. These are labelled **AI NPC** instead of being assigned an unsupported exact name. The filter is based on known client vtables; it cannot guarantee a perfect hostile/friendly split for every custom or generic AI entity.
+The supplied client DLL does not expose a separate client RTTI type for every server-side NPC classname. The labels for generic AI entities are therefore based on replicated team/weapon data rather than an invented classname.
 
 ## Overlay controls
 
-- **Show friendly / neutral NPCs** adds the known friendly classes to the overlay.
-- **2D box** draws a screen-space rectangle around the projected bounds.
-- **3D box** projects the eight collision-bound corners and draws the twelve box edges. Edges are clipped against the camera near plane so that partially visible NPCs do not make the entire box disappear.
-- Green boxes identify the configured hostile list; blue boxes identify the friendly list.
-- The scan line reports readable entity slots, non-null pointers, client-module vtables, class matches, valid entities, and boxes currently on screen.
+- **Show friendly / neutral NPCs** adds supported friendly NPCs to the overlay.
+- **2D box** draws a screen-space rectangle around projected bounds.
+- **3D box** projects the eight collision-bound corners and draws the twelve box edges. Edges are clipped against the camera near plane.
+- Green boxes identify hostile NPCs; blue boxes identify friendly NPCs.
+- The scan line reports readable entity slots, pointers, client-module vtables, class matches, valid living NPCs, and projected boxes.
+
+## Stability and focus
+
+The camera matrix is sampled twice and rejected when the two reads disagree. A last-known-good matrix is retained briefly during transient camera updates. Entity snapshots refresh every 250 ms, while projection is refreshed independently at approximately 120 Hz. Small changes between consecutive projected boxes are smoothed.
+
+The overlay is visible only while the Synergy process owns the foreground window. It is hidden on Alt+Tab, when the game is minimized, or when no valid live NPC boxes are available. The transparent window is created only after in-game entities have been detected, so the main menu does not trigger overlay rendering.
 
 ## Displayed data
 
-- NPC name from the recognized client class.
-- Collision-bound dimensions.
-- Health and maximum health where readable and plausible.
-- Active weapon when its handle resolves to a known weapon class.
-- Armor remains unavailable because the supplied binaries do not establish a verified common NPC armor field.
-
-## Internal mode
-
-The menu explains why Internal is unavailable. Source client-plugin loading is subject to module-signature checks; the Source SDK documents that unsigned plugins are not generally accepted for signed applications. An internal build would require a Valve-signed client plugin or bypassing the signature/security restrictions. This project does not disable those checks or inject code into Synergy.
-
-Reference: [ValveSoftware/source-sdk-2013 — Plugin module signing](https://github.com/ValveSoftware/source-sdk-2013/issues/76).
+- NPC label based on the verified class or generic AI team/weapon classification.
+- Health is shown only when a positive client-side value is available.
+- Active weapon is shown when its entity handle resolves to a known weapon class.
+- Armor displays as unavailable. The supplied binaries do not establish a verified common NPC armor field, so the app does not reuse the player-only armor offset.
+- Maximum health is not displayed; the previous offset produced invalid values.
 
 ## Scope
 
