@@ -59,6 +59,7 @@ bool g_overlayVisible = true;
 bool g_gameWasForeground = false;
 bool g_internalMode = false;
 bool g_internalLoaded = false;
+bool g_internalReady = false;
 bool g_internalVisible = true;
 UINT g_hotkey = VK_F8;
 std::atomic_bool g_workerStop{true};
@@ -612,44 +613,61 @@ void UpdateOverlay() {
 
 void CreateControls(HWND window) {
     CreateWindowExW(0, L"STATIC", L"Synergy NPC Overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
-    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 600, 24, window, nullptr, g_instance, nullptr);
-    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 600, 24, window, nullptr, g_instance, nullptr);
-    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy | 3D | friendly OFF | F8", WS_CHILD | WS_VISIBLE, 24, 110, 600, 24, window, nullptr, g_instance, nullptr);
-    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 620, 72, window, nullptr, g_instance, nullptr);
+    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 640, 24, window, nullptr, g_instance, nullptr);
+    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 640, 24, window, nullptr, g_instance, nullptr);
+    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Mode: External", WS_CHILD | WS_VISIBLE, 24, 110, 640, 24, window, nullptr, g_instance, nullptr);
+    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 640, 66, window, nullptr, g_instance, nullptr);
 
-    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 222, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Render mode:", WS_CHILD | WS_VISIBLE, 24, 220, 110, 24, window, nullptr, g_instance, nullptr);
+    g_renderModeCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        140, 214, 150, 110, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_RENDER_MODE)), g_instance, nullptr);
+    SendMessageW(g_renderModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"External"));
+    SendMessageW(g_renderModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Internal"));
+    SendMessageW(g_renderModeCombo, CB_SETCURSEL, g_internalMode ? 1 : 0, 0);
+
+    g_injectButton = CreateWindowExW(0, L"BUTTON", L"Inject Internal", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        312, 214, 140, 30, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_INJECT_INTERNAL)), g_instance, nullptr);
+    g_unloadButton = CreateWindowExW(0, L"BUTTON", L"Unload Internal", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        464, 214, 140, 30, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_UNLOAD_INTERNAL)), g_instance, nullptr);
+    g_internalStatus = CreateWindowExW(0, L"STATIC", L"Game: not detected | Internal module: not loaded",
+        WS_CHILD | WS_VISIBLE, 24, 248, 640, 24, window, nullptr, g_instance, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 284, 110, 24, window, nullptr, g_instance, nullptr);
     g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 217, 120, 130, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
+        140, 278, 120, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
-    SendMessageW(g_hotkeyCombo, CB_SETCURSEL, 0, 0);
+    SendMessageW(g_hotkeyCombo, CB_SETCURSEL, g_hotkey == VK_INSERT ? 1 : 0, 0);
 
     g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show friendly / neutral NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        24, 260, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
-    SendMessageW(g_friendlyCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+        312, 280, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
+    SendMessageW(g_friendlyCheck, BM_SETCHECK, g_showFriendlyNpc.load() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    CreateWindowExW(0, L"STATIC", L"Max distance:", WS_CHILD | WS_VISIBLE, 24, 304, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Max distance:", WS_CHILD | WS_VISIBLE, 24, 332, 110, 24, window, nullptr, g_instance, nullptr);
     g_distanceSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
-        140, 294, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_SLIDER)), g_instance, nullptr);
+        140, 322, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_SLIDER)), g_instance, nullptr);
     SendMessageW(g_distanceSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 200));
     SendMessageW(g_distanceSlider, TBM_SETTICFREQ, 10, 0);
     SendMessageW(g_distanceSlider, TBM_SETPOS, TRUE,
         static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(g_maxDistance.load() / 100.0f)), 0, 200)));
     g_distanceValue = CreateWindowExW(0, L"STATIC", L"5000 units", WS_CHILD | WS_VISIBLE | SS_RIGHT,
-        510, 300, 110, 24, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_VALUE)), g_instance, nullptr);
+        510, 328, 110, 24, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_VALUE)), g_instance, nullptr);
     UpdateDistanceValue();
 
-    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 354, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 382, 110, 24, window, nullptr, g_instance, nullptr);
     g_boxStyleCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 349, 160, 120, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
+        140, 376, 160, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2D box"));
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3D box"));
-    SendMessageW(g_boxStyleCombo, CB_SETCURSEL, 1, 0);
+    SendMessageW(g_boxStyleCombo, CB_SETCURSEL, g_boxStyleSelection.load(), 0);
 
-    CreateWindowExW(0, L"STATIC", L"Green: enemies. Blue: friendly. F8 / Insert: show or hide.", WS_CHILD | WS_VISIBLE,
-        24, 395, 460, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"F8 / Insert toggles visibility in the selected mode. 0 distance = unlimited.",
+        WS_CHILD | WS_VISIBLE, 24, 422, 590, 24, window, nullptr, g_instance, nullptr);
     CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        535, 424, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
+        565, 460, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
+
+    UpdateInternalUi(false);
+    SetOverlayStatus();
 }
 
 LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
