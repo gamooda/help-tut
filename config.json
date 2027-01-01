@@ -1,0 +1,19 @@
+{
+  "module_name": "client.dll",
+  "entity_list_offset": "0x0",
+  "view_matrix_offset": "0x0",
+  "entity_stride": 4,
+  "entity_pointer_offset": "0x0",
+  "npc_flag_offset": "0x0",
+  "npc_flag_mask": "0x0",
+  "origin_offset": "0x0",
+  "max_entities": 0,
+  "pointer_size": 4,
+  "npc_height": 72.0,
+  "max_distance": 5000.0,
+  "pattern_scan_enabled": false,
+  "entity_list_pattern": "",
+  "view_matrix_pattern": "",
+  "entity_list_pattern_adjustment": 0,
+  "view_matrix_pattern_adjustment": 0
+}
