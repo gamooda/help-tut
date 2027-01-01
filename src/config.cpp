@@ -134,5 +134,6 @@ bool OffsetsConfigured(const Config& config) {
            config.viewArrayPointerOffset != 0 &&
            config.viewSingleMatrixOffset != 0 &&
            config.viewRecordStride != 0 &&
-           !config.hostileNpcVtableRvas.empty();
+           !config.hostileNpcVtableRvas.empty() &&
+           !config.weaponVtableRvas.empty();
 }
