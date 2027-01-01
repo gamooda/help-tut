@@ -142,38 +142,72 @@ bool WorldToScreen(const Vec3& point, const float* matrix, int width, int height
 }
 }
 
-DWORD FindSynergyProcess() {
+DWORD FindSynergyProcess(const std::wstring& moduleName) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
+
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
-    DWORD processId = 0;
+    std::vector<DWORD> candidates;
+
     if (Process32FirstW(snapshot, &entry)) {
         do {
-            if (_wcsicmp(entry.szExeFile, L"synergy.exe") == 0) {
-                processId = entry.th32ProcessID;
-                break;
+            if (_wcsicmp(entry.szExeFile, L"synergy.exe") == 0 || _wcsicmp(entry.szExeFile, L"hl2.exe") == 0) {
+                candidates.push_back(entry.th32ProcessID);
             }
         } while (Process32NextW(snapshot, &entry));
     }
+
     CloseHandle(snapshot);
-    return processId;
+
+    for (const DWORD processId : candidates) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processId);
+        if (!process) continue;
+
+        std::uintptr_t moduleBase = 0;
+        std::uint32_t moduleSize = 0;
+        const bool hasClientModule = FindModule(processId, moduleName, moduleBase, moduleSize);
+        CloseHandle(process);
+
+        if (hasClientModule && FindWindowForProcess(processId)) return processId;
+    }
+
+    return 0;
 }
 
 bool AttachProcess(ProcessState& state, const Config& config) {
     CloseProcess(state);
-    const DWORD processId = FindSynergyProcess();
+    const DWORD processId = FindSynergyProcess(config.moduleName);
     if (processId == 0) return false;
+
     HANDLE process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, processId);
     if (!process) return false;
+
     state.handle = process;
     state.processId = processId;
     state.gameWindow = FindWindowForProcess(processId);
-    if (FindModule(processId, config.moduleName, state.moduleBase, state.moduleSize) && OffsetsConfigured(config)) {
+
+    if (!FindModule(processId, config.moduleName, state.moduleBase, state.moduleSize)) {
+        CloseProcess(state);
+        return false;
+    }
+
+    BOOL isWow64 = FALSE;
+    if (IsWow64Process(process, &isWow64)) {
+        state.targetPointerSize = isWow64 ? 4u : 8u;
+    }
+
+    if (state.targetPointerSize == 0) {
+        CloseProcess(state);
+        return false;
+    }
+
+    if (OffsetsConfigured(config)) {
         state.resolvedEntityListOffset = ResolveOffset(state, config, true);
         state.resolvedViewMatrixOffset = ResolveOffset(state, config, false);
         state.offsetsResolved = state.resolvedEntityListOffset != 0 && state.resolvedViewMatrixOffset != 0;
     }
+
     return true;
 }
 
@@ -190,7 +224,7 @@ std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config
     const auto viewMatrixOffset = state.resolvedViewMatrixOffset;
 
     std::uintptr_t entityList = 0;
-    if (!ReadPointer(state.handle, state.moduleBase + entityListOffset, config.pointerSize, entityList) || entityList == 0) return markers;
+    if (!ReadPointer(state.handle, state.moduleBase + entityListOffset, state.targetPointerSize, entityList) || entityList == 0) return markers;
 
     float matrix[16]{};
     SIZE_T matrixRead = 0;
@@ -199,7 +233,7 @@ std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config
     for (std::uint32_t index = 0; index < config.maxEntities; ++index) {
         const auto entryAddress = entityList + static_cast<std::uintptr_t>(index) * config.entityStride + config.entityPointerOffset;
         std::uintptr_t entity = 0;
-        if (!ReadPointer(state.handle, entryAddress, config.pointerSize, entity) || entity == 0) continue;
+        if (!ReadPointer(state.handle, entryAddress, state.targetPointerSize, entity) || entity == 0) continue;
 
         std::uint32_t flags = 0;
         if (!ReadValue(state.handle, entity + config.npcFlagOffset, flags)) continue;
