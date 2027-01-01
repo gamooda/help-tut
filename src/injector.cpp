@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <cwchar>
+#include <cstdint>
 
 namespace {
 struct RemoteModule {
@@ -177,16 +178,14 @@ bool Unload(DWORD processId, const std::wstring& dllPath) {
 }
 }
 
-int wmain(int argc, wchar_t** argv) {
-    if (argc < 4) return 2;
+bool IsInternalLoaded(DWORD processId) {
+    return FindModule(processId, L"SynergyInternal.dll") != 0;
+}
 
-    wchar_t* end = nullptr;
-    const unsigned long rawPid = wcstoul(argv[2], &end, 10);
-    if (!end || *end != L'\0' || rawPid == 0 || rawPid > 0xFFFFFFFFUL) return 3;
+bool InjectInternal(DWORD processId, const std::wstring& dllPath) {
+    return Inject(processId, dllPath);
+}
 
-    const DWORD processId = static_cast<DWORD>(rawPid);
-    const std::wstring dllPath = argv[3];
-    if (_wcsicmp(argv[1], L"inject") == 0) return Inject(processId, dllPath) ? 0 : 10;
-    if (_wcsicmp(argv[1], L"unload") == 0) return Unload(processId, dllPath) ? 0 : 11;
-    return 4;
+bool UnloadInternal(DWORD processId, const std::wstring& dllPath) {
+    return Unload(processId, dllPath);
 }
