@@ -109,8 +109,9 @@ bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, fl
     if (!ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod)) return false;
     if (expectedMethod != state.engineBase + config.viewRootExpectedMethodRva) return false;
 
-    std::uint32_t viewCount = 0;
+    std::int32_t viewCount = 0;
     if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCount)) return false;
+    if (viewCount > 64) return false;
 
     std::uintptr_t matrixAddress = 0;
     if (viewCount <= 1) {
@@ -128,9 +129,9 @@ bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, fl
     if (!ReadProcessMemory(state.handle, reinterpret_cast<LPCVOID>(matrixAddress), matrix, sizeof(float) * 16, &bytesRead) || bytesRead != sizeof(float) * 16) return false;
 
     bool hasMagnitude = false;
-    for (const float value : std::span<const float, 16>(matrix, 16)) {
-        if (!std::isfinite(value)) return false;
-        if (std::abs(value) > 0.0001f) hasMagnitude = true;
+    for (int index = 0; index < 16; ++index) {
+        if (!std::isfinite(matrix[index])) return false;
+        if (std::abs(matrix[index]) > 0.0001f) hasMagnitude = true;
     }
     return hasMagnitude;
 }
