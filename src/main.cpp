@@ -912,7 +912,7 @@ void CreateControls(HWND window) {
     g_unloadButton = CreateWindowExW(0, L"BUTTON", L"Unload Internal", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         464, 214, 140, 30, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_UNLOAD_INTERNAL)), g_instance, nullptr);
     g_internalStatus = CreateWindowExW(0, L"STATIC", L"Game: not detected | Internal module: not loaded",
-        WS_CHILD | WS_VISIBLE, 24, 248, 690, 66, window, nullptr, g_instance, nullptr);
+        WS_CHILD | WS_VISIBLE, 24, 248, 690, 100, window, nullptr, g_instance, nullptr);
 
     CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 352, 110, 24, window, nullptr, g_instance, nullptr);
     g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
