@@ -499,7 +499,7 @@ void InjectInternalModule() {
 }
 
 void UnloadInternalModule() {
-    if (!g_internalMode || !g_process.processId || g_internalDllPath.empty()) return;
+    if (!g_process.processId || g_internalDllPath.empty()) return;
     const bool unloaded = UnloadInternal(g_process.processId, g_internalDllPath);
     g_internalLoaded = IsInternalLoaded(g_process.processId);
     g_internalReady = false;
@@ -778,6 +778,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 690, 540, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
+
+    SetOverlayStatus();
+    UpdateInternalUi(false);
 
     if (!g_offsetsReady) {
         SetWindowTextW(g_offsetStatus, L"config.json is missing or invalid");
