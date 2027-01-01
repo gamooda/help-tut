@@ -281,19 +281,24 @@ bool InstallEndSceneHook() {
     return installed;
 }
 
-void RemoveEndSceneHook() {
-    if (!g_endSceneSlot || !g_originalEndScene) return;
+bool RemoveEndSceneHook() {
+    if (!g_endSceneSlot || !g_originalEndScene) return true;
     DWORD previousProtection = 0;
-    if (VirtualProtect(g_endSceneSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) {
-        void* current = *g_endSceneSlot;
-        if (current == reinterpret_cast<void*>(&HookEndScene)) {
-            InterlockedExchangePointer(reinterpret_cast<void* volatile*>(g_endSceneSlot),
-                reinterpret_cast<void*>(g_originalEndScene));
-        }
-        DWORD ignored = 0;
-        VirtualProtect(g_endSceneSlot, sizeof(void*), previousProtection, &ignored);
+    if (!VirtualProtect(g_endSceneSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &previousProtection)) return false;
+
+    void* current = *g_endSceneSlot;
+    const bool owned = current == reinterpret_cast<void*>(&HookEndScene);
+    const bool alreadyRestored = current == reinterpret_cast<void*>(g_originalEndScene);
+    if (owned) {
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(g_endSceneSlot),
+            reinterpret_cast<void*>(g_originalEndScene));
     }
+
+    DWORD ignored = 0;
+    VirtualProtect(g_endSceneSlot, sizeof(void*), previousProtection, &ignored);
+    if (!owned && !alreadyRestored) return false;
     g_endSceneSlot = nullptr;
+    return true;
 }
 
 void InternalWorker() {
@@ -365,20 +370,21 @@ DWORD WINAPI InitializeThread(LPVOID) {
     return 0;
 }
 
-void StopInternal() {
+bool StopInternal() {
     g_stop.store(true, std::memory_order_release);
-    RemoveEndSceneHook();
+    const bool hookRemoved = RemoveEndSceneHook();
     if (g_worker.joinable()) g_worker.join();
     while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
-    g_originalEndScene = nullptr;
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
+    if (!hookRemoved) return false;
+    g_originalEndScene = nullptr;
+    return true;
 }
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalStop(LPVOID) {
-    StopInternal();
-    return 1;
+    return StopInternal() ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI SynergyInternalReady(LPVOID) {
