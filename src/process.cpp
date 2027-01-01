@@ -91,9 +91,24 @@ bool ContainsVtable(const std::vector<std::uint64_t>& values, std::uint64_t valu
     return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-std::wstring NpcName(std::uint64_t vtableRva, bool friendly) {
+std::wstring NpcName(std::uint64_t vtableRva, std::int32_t team, std::uint64_t weaponVtableRva) {
+    if (vtableRva == 0x725954) {
+        if (team == 2) {
+            if (weaponVtableRva == 0x7934C4 || weaponVtableRva == 0x78FEE4) return L"Metrocop";
+            if (weaponVtableRva == 0x7913E4) return L"Combine Shotgunner";
+            if (weaponVtableRva == 0x78A5D4 || weaponVtableRva == 0x792454 ||
+                weaponVtableRva == 0x78ACD4 || weaponVtableRva == 0x790724 ||
+                weaponVtableRva == 0x7A7874) return L"Combine Soldier";
+            return L"Combine NPC";
+        }
+        if (team == 3) {
+            if (weaponVtableRva != 0) return L"Rebel Soldier";
+            return L"Citizen";
+        }
+        return L"NPC";
+    }
+
     switch (vtableRva) {
-        case 0x725954: return L"AI NPC";
         case 0x772694: return L"Barnacle";
         case 0x7780D4: return L"Antlion Guard";
         case 0x778FB4: return L"Manhack";
@@ -104,7 +119,7 @@ std::wstring NpcName(std::uint64_t vtableRva, bool friendly) {
         case 0x770914: return L"Vortigaunt";
         case 0x772D54: return L"Barney";
         case 0x7A3BD4: return L"NPC Puppet";
-        default: return friendly ? L"Friendly NPC" : L"Hostile NPC";
+        default: return team == 3 ? L"Friendly NPC" : L"Hostile NPC";
     }
 }
 
@@ -140,6 +155,44 @@ std::wstring WeaponName(std::uint64_t vtableRva, const Config& config) {
     }
 }
 
+bool IsLikelyHostileWeapon(std::uint64_t vtableRva, const Config& config) {
+    if (!ContainsVtable(config.weaponVtableRvas, vtableRva)) return false;
+    switch (vtableRva) {
+        case 0x78A5D4:
+        case 0x792454:
+        case 0x78FEE4:
+        case 0x7913E4:
+        case 0x790724:
+        case 0x7934C4:
+        case 0x78ACD4:
+        case 0x7A7874:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ResolveWeapon(HANDLE process, const ProcessState& state, const Config& config,
+    const std::vector<std::uint32_t>& entityPointers, const std::vector<bool>& slotRead,
+    std::uintptr_t entity, std::uint64_t& weaponVtableRva, std::wstring& weaponName) {
+    std::uint32_t handle = 0xFFFFFFFF;
+    if (!ReadValue(process, entity + config.activeWeaponOffset, handle) || handle == 0xFFFFFFFF) return false;
+
+    const std::uint32_t index = handle & 0xFFF;
+    if (index >= entityPointers.size() || !slotRead[index]) return false;
+
+    const auto weaponEntity = static_cast<std::uintptr_t>(entityPointers[index]);
+    if (weaponEntity < 0x10000) return false;
+
+    std::uint32_t vtable = 0;
+    if (!ReadValue(process, weaponEntity, vtable)) return false;
+    if (vtable < state.clientBase || vtable >= state.clientBase + state.clientSize) return false;
+
+    weaponVtableRva = static_cast<std::uint64_t>(vtable - state.clientBase);
+    weaponName = WeaponName(weaponVtableRva, config);
+    return !weaponName.empty();
+}
+
 ClipPoint TransformPoint(const Vec3& point, const float* matrix) {
     return {
         matrix[0] * point.x + matrix[1] * point.y + matrix[2] * point.z + matrix[3],
@@ -165,6 +218,66 @@ bool ToScreen(const ClipPoint& point, int width, int height, POINT& result) {
 
     result.x = static_cast<LONG>((normalizedX + 1.0f) * 0.5f * static_cast<float>(width));
     result.y = static_cast<LONG>((1.0f - normalizedY) * 0.5f * static_cast<float>(height));
+    return true;
+}
+
+bool ResolveMatrixAddress(const ProcessState& state, const Config& config, std::uintptr_t viewRoot, std::uintptr_t& matrixAddress) {
+    std::int32_t viewCountA = 0;
+    std::int32_t viewCountB = 0;
+    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCountA)) return false;
+    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCountB)) return false;
+    if (viewCountA != viewCountB || viewCountA < 1 || viewCountA > 16) return false;
+
+    if (viewCountA == 1) {
+        matrixAddress = viewRoot + config.viewSingleMatrixOffset;
+        return true;
+    }
+
+    std::uintptr_t viewArrayA = 0;
+    std::uintptr_t viewArrayB = 0;
+    if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArrayA)) return false;
+    if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArrayB)) return false;
+    if (viewArrayA == 0 || viewArrayA != viewArrayB) return false;
+
+    const auto displacement = static_cast<std::int64_t>(static_cast<std::uint64_t>(viewCountA) * config.viewRecordStride);
+    const auto signedAddress = static_cast<std::int64_t>(viewArrayA) + displacement + config.viewMatrixArrayAdjustment;
+    if (signedAddress <= 0) return false;
+
+    matrixAddress = static_cast<std::uintptr_t>(signedAddress);
+    return true;
+}
+
+bool ReadStableMatrixAt(HANDLE process, std::uintptr_t address, float matrix[16]) {
+    float first[16]{};
+    float second[16]{};
+    SIZE_T firstBytes = 0;
+    SIZE_T secondBytes = 0;
+
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), first, sizeof(first), &firstBytes) ||
+        firstBytes != sizeof(first)) return false;
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), second, sizeof(second), &secondBytes) ||
+        secondBytes != sizeof(second)) return false;
+
+    float maxDelta = 0.0f;
+    float xMagnitude = 0.0f;
+    float yMagnitude = 0.0f;
+    float wMagnitude = 0.0f;
+
+    for (int index = 0; index < 16; ++index) {
+        if (!std::isfinite(first[index]) || !std::isfinite(second[index])) return false;
+        maxDelta = std::max(maxDelta, std::abs(first[index] - second[index]));
+        matrix[index] = second[index];
+    }
+
+    if (maxDelta > 0.12f) return false;
+
+    for (int index = 0; index < 4; ++index) {
+        xMagnitude += matrix[index] * matrix[index];
+        yMagnitude += matrix[4 + index] * matrix[4 + index];
+        wMagnitude += matrix[12 + index] * matrix[12 + index];
+    }
+
+    if (xMagnitude < 0.000001f || yMagnitude < 0.000001f || wMagnitude < 0.000001f) return false;
     return true;
 }
 }
@@ -260,46 +373,22 @@ void CloseProcess(ProcessState& state) {
 bool ReadWorldToScreenMatrix(const ProcessState& state, const Config& config, float matrix[16]) {
     if (!state.handle || state.engineBase == 0) return false;
 
-    std::uintptr_t viewRoot = 0;
-    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRoot) || viewRoot == 0) return false;
+    std::uintptr_t viewRootA = 0;
+    std::uintptr_t viewRootB = 0;
+    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRootA)) return false;
+    if (!ReadPointer(state.handle, state.engineBase + config.engineViewRootRva, 4, viewRootB)) return false;
+    if (viewRootA == 0 || viewRootA != viewRootB) return false;
 
     std::uintptr_t viewVtable = 0;
-    if (!ReadPointer(state.handle, viewRoot, 4, viewVtable) || viewVtable == 0) return false;
+    if (!ReadPointer(state.handle, viewRootA, 4, viewVtable) || viewVtable == 0) return false;
 
     std::uintptr_t expectedMethod = 0;
     if (!ReadPointer(state.handle, viewVtable + config.viewRootVtableCheckOffset, 4, expectedMethod)) return false;
     if (expectedMethod != state.engineBase + config.viewRootExpectedMethodRva) return false;
 
-    std::int32_t viewCount = 0;
-    if (!ReadValue(state.handle, viewRoot + config.viewCountOffset, viewCount)) return false;
-    if (viewCount < 0 || viewCount > 64) return false;
-
     std::uintptr_t matrixAddress = 0;
-
-    if (viewCount <= 1) {
-        matrixAddress = viewRoot + config.viewSingleMatrixOffset;
-    } else {
-        std::uintptr_t viewArray = 0;
-        if (!ReadPointer(state.handle, viewRoot + config.viewArrayPointerOffset, 4, viewArray) || viewArray == 0) return false;
-
-        const auto displacement = static_cast<std::int64_t>(static_cast<std::uint64_t>(viewCount) * config.viewRecordStride);
-        const auto signedAddress = static_cast<std::int64_t>(viewArray) + displacement + config.viewMatrixArrayAdjustment;
-        if (signedAddress <= 0) return false;
-
-        matrixAddress = static_cast<std::uintptr_t>(signedAddress);
-    }
-
-    SIZE_T bytesRead = 0;
-    if (!ReadProcessMemory(state.handle, reinterpret_cast<LPCVOID>(matrixAddress), matrix, sizeof(float) * 16, &bytesRead) ||
-        bytesRead != sizeof(float) * 16) return false;
-
-    bool hasMagnitude = false;
-    for (int index = 0; index < 16; ++index) {
-        if (!std::isfinite(matrix[index])) return false;
-        if (std::abs(matrix[index]) > 0.0001f) hasMagnitude = true;
-    }
-
-    return hasMagnitude;
+    if (!ResolveMatrixAddress(state, config, viewRootA, matrixAddress)) return false;
+    return ReadStableMatrixAt(state.handle, matrixAddress, matrix);
 }
 
 std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& config, bool showFriendly, ScanStats& stats) {
@@ -358,6 +447,7 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
 
     for (std::size_t index = 0; index < entryCount; ++index) {
         if (!slotRead[index]) continue;
+
         const auto entity = static_cast<std::uintptr_t>(entityPointers[index]);
         if (entity < 0x10000) continue;
         ++stats.nonNullPointers;
@@ -368,10 +458,37 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         ++stats.moduleVtables;
 
         const auto vtableRva = static_cast<std::uint64_t>(vtable - state.clientBase);
-        const bool friendly = ContainsVtable(config.friendlyNpcVtableRvas, vtableRva);
-        const bool hostile = ContainsVtable(config.hostileNpcVtableRvas, vtableRva);
-        if (!friendly && !hostile) continue;
+        const bool genericAi = vtableRva == 0x725954;
+        const bool listedFriendly = ContainsVtable(config.friendlyNpcVtableRvas, vtableRva);
+        const bool listedHostile = ContainsVtable(config.hostileNpcVtableRvas, vtableRva) && !genericAi;
 
+        if (!genericAi && !listedFriendly && !listedHostile) continue;
+
+        std::uint8_t lifeState = 0xFF;
+        if (!ReadValue(state.handle, entity + config.lifeStateOffset, lifeState) || lifeState != 0) continue;
+
+        std::int32_t team = 0;
+        if (!ReadValue(state.handle, entity + config.teamOffset, team)) continue;
+
+        std::uint64_t weaponVtableRva = 0;
+        std::wstring weaponName;
+        ResolveWeapon(state.handle, state, config, entityPointers, slotRead, entity, weaponVtableRva, weaponName);
+
+        bool friendly = listedFriendly;
+        bool hostile = listedHostile;
+
+        if (team == 2) {
+            friendly = false;
+            hostile = true;
+        } else if (team == 3) {
+            friendly = true;
+            hostile = false;
+        } else if (genericAi) {
+            hostile = IsLikelyHostileWeapon(weaponVtableRva, config);
+            friendly = false;
+        }
+
+        if (!friendly && !hostile) continue;
         if (friendly) {
             ++stats.friendlyMatches;
             if (!showFriendly) continue;
@@ -393,35 +510,17 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         if (maxs.z - mins.z < 4.0f || maxs.z - mins.z > 1200.0f) continue;
 
         WorldNpc npc;
+        npc.identity = entity;
         npc.origin = {origin.x, origin.y, origin.z};
         npc.mins = {mins.x, mins.y, mins.z};
         npc.maxs = {maxs.x, maxs.y, maxs.z};
-        npc.name = NpcName(vtableRva, friendly);
+        npc.name = NpcName(vtableRva, team, weaponVtableRva);
+        npc.weapon = std::move(weaponName);
+        npc.team = team;
         npc.friendly = friendly;
 
         if (ReadValue(state.handle, entity + config.healthOffset, npc.health)) {
-            npc.hasHealth = npc.health >= 0 && npc.health <= 100000;
-        }
-        if (ReadValue(state.handle, entity + config.maxHealthOffset, npc.maxHealth)) {
-            npc.hasMaxHealth = npc.maxHealth > 0 && npc.maxHealth <= 10000;
-        }
-        if (config.armorOffset != 0 && ReadValue(state.handle, entity + config.armorOffset, npc.armor)) {
-            npc.hasArmor = npc.armor >= 0 && npc.armor <= 10000;
-        }
-
-        std::uint32_t activeWeaponHandle = 0xFFFFFFFF;
-        if (ReadValue(state.handle, entity + config.activeWeaponOffset, activeWeaponHandle) && activeWeaponHandle != 0xFFFFFFFF) {
-            const std::uint32_t weaponIndex = activeWeaponHandle & 0xFFF;
-            if (weaponIndex < entityPointers.size() && slotRead[weaponIndex]) {
-                const auto weaponEntity = static_cast<std::uintptr_t>(entityPointers[weaponIndex]);
-                if (weaponEntity >= 0x10000) {
-                    std::uint32_t weaponVtable = 0;
-                    if (ReadValue(state.handle, weaponEntity, weaponVtable) &&
-                        weaponVtable >= state.clientBase && weaponVtable < state.clientBase + state.clientSize) {
-                        npc.weapon = WeaponName(static_cast<std::uint64_t>(weaponVtable - state.clientBase), config);
-                    }
-                }
-            }
+            npc.hasHealth = npc.health > 0 && npc.health <= 100000;
         }
 
         ++stats.validEntities;
@@ -460,6 +559,7 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
         }
 
         EntityMarker marker;
+        marker.identity = entity.identity;
         marker.name = entity.name;
         marker.friendly = entity.friendly;
 
@@ -513,13 +613,11 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
         std::wstring details;
         if (entity.hasHealth) {
             details = L"HP " + std::to_wstring(entity.health);
-            if (entity.hasMaxHealth) details += L"/" + std::to_wstring(entity.maxHealth);
         } else {
             details = L"HP —";
         }
 
-        details += L"  |  ARM ";
-        details += entity.hasArmor ? std::to_wstring(entity.armor) : L"—";
+        details += L"  |  ARM —";
 
         if (!entity.weapon.empty()) {
             details += L"  |  ";
