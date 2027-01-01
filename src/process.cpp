@@ -514,7 +514,8 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         npc.origin = {origin.x, origin.y, origin.z};
         npc.mins = {mins.x, mins.y, mins.z};
         npc.maxs = {maxs.x, maxs.y, maxs.z};
-        npc.name = NpcName(vtableRva, team, weaponVtableRva);
+        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 2 : team;
+        npc.name = NpcName(vtableRva, displayTeam, weaponVtableRva);
         npc.weapon = std::move(weaponName);
         npc.team = team;
         npc.friendly = friendly;
