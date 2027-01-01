@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <filesystem>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -143,9 +144,6 @@ void UpdateOverlay() {
     std::vector<EntityMarker> markers;
     if (g_offsetsReady && g_overlayVisible) {
         markers = ReadNpcMarkers(g_process, g_config, client.right - client.left, client.bottom - client.top);
-    }
-    for (auto& marker : markers) {
-        OffsetRect(&marker.bounds, screenBounds.left, screenBounds.top);
     }
     UpdateOverlayWindow(g_overlayWindow, screenBounds, markers, g_overlayVisible);
 }
