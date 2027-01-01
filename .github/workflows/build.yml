@@ -95,9 +95,71 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exports = & dumpbin /exports "build/Release/SynergyInternal.dll"
+          function Get-PeExportNames([string]$path) {
+            $stream = [System.IO.File]::OpenRead($path)
+            $reader = [System.IO.BinaryReader]::new($stream)
+            try {
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset + 4
+              $machine = $reader.ReadUInt16()
+              $sectionCount = $reader.ReadUInt16()
+              $stream.Position = $peOffset + 20
+              $optionalSize = $reader.ReadUInt16()
+              $optionalOffset = $peOffset + 24
+              $stream.Position = $optionalOffset + 60
+              $headersSize = $reader.ReadUInt32()
+              $stream.Position = $optionalOffset + 96
+              $exportRva = $reader.ReadUInt32()
+              $exportSize = $reader.ReadUInt32()
+              if ($machine -ne 0x14C -or $exportRva -eq 0 -or $exportSize -eq 0) { throw "Invalid x86 DLL export directory: $path" }
+              $sections = @()
+              $sectionOffset = $optionalOffset + $optionalSize
+              for ($index = 0; $index -lt $sectionCount; $index++) {
+                $stream.Position = $sectionOffset + ($index * 40) + 8
+                $virtualSize = $reader.ReadUInt32()
+                $virtualAddress = $reader.ReadUInt32()
+                $rawSize = $reader.ReadUInt32()
+                $rawPointer = $reader.ReadUInt32()
+                $sections += [pscustomobject]@{ VirtualSize = $virtualSize; VirtualAddress = $virtualAddress; RawSize = $rawSize; RawPointer = $rawPointer }
+              }
+              function Resolve-Rva([uint32]$rva, [object[]]$sections, [uint32]$headersSize) {
+                if ($rva -lt $headersSize) { return [int64]$rva }
+                foreach ($section in $sections) {
+                  $span = [Math]::Max([uint64]$section.VirtualSize, [uint64]$section.RawSize)
+                  if ([uint64]$rva -ge [uint64]$section.VirtualAddress -and [uint64]$rva -lt ([uint64]$section.VirtualAddress + $span)) {
+                    return [int64]([uint64]$section.RawPointer + ([uint64]$rva - [uint64]$section.VirtualAddress))
+                  }
+                }
+                throw ("Unable to resolve PE RVA 0x{0:X}" -f $rva)
+              }
+              $exportOffset = Resolve-Rva $exportRva $sections $headersSize
+              $stream.Position = $exportOffset + 24
+              $nameCount = $reader.ReadUInt32()
+              $namesRva = $reader.ReadUInt32()
+              $namesOffset = Resolve-Rva $namesRva $sections $headersSize
+              $names = [System.Collections.Generic.List[string]]::new()
+              for ($index = 0; $index -lt $nameCount; $index++) {
+                $stream.Position = $namesOffset + ($index * 4)
+                $nameRva = $reader.ReadUInt32()
+                $nameOffset = Resolve-Rva $nameRva $sections $headersSize
+                $stream.Position = $nameOffset
+                $builder = [System.Text.StringBuilder]::new()
+                while ($stream.Position -lt $stream.Length) {
+                  $character = $reader.ReadByte()
+                  if ($character -eq 0) { break }
+                  [void]$builder.Append([char]$character)
+                }
+                $names.Add($builder.ToString())
+              }
+              return $names.ToArray()
+            } finally {
+              $reader.Dispose()
+            }
+          }
+          $exports = Get-PeExportNames "build/Release/SynergyInternal.dll"
           foreach ($symbol in @("SynergyInternalStop", "SynergyInternalReady", "SynergyInternalGetDiagnostics")) {
-            if (($exports -join "`n") -notmatch [regex]::Escape($symbol)) { throw "Missing Internal export: $symbol" }
+            if ($exports -notcontains $symbol) { throw "Missing Internal export: $symbol" }
           }
           $sources = Get-ChildItem "src" -Filter "*.cpp" -Recurse
           $forbidden = $sources | Select-String -Pattern "sv_cheats|ClientCmd|ServerCommand|Cvar_Set|ServerCommand"
