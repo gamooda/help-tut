@@ -1,6 +1,6 @@
 # SynergyOverlay
 
-SynergyOverlay is an external overlay educational tool for local Synergy gameplay. It is a separate Win32 process. It uses read-only process access and a transparent click-through window. It does not inject code, install hooks, patch game memory, write to the game process, or communicate over the network.
+SynergyOverlay is a read-only external NPC overlay for local Synergy gameplay. It runs as a separate Win32 process and draws through a transparent click-through window. It does not write to game memory, inject code, install hooks, or bypass anti-cheat protections.
 
 ## Build
 
@@ -11,45 +11,62 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
-The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.json` next to the executable.
+The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.json` next to it.
 
 ## Use
 
 1. Start the same Synergy build whose DLL files were used to derive the configuration.
 2. Launch `SynergyOverlay.exe`.
 3. Select **Find Synergy game**.
-4. Check that the menu reports **DLL layout verified**.
-5. Select **Start overlay**. Use F8 or Insert to show or hide the overlay.
+4. Confirm that the game and DLL layout are detected.
+5. Select **Start overlay**.
+6. Use F8 or Insert to show or hide the overlay.
 
-The app scans the client entity array on a worker thread and refreshes the view matrix separately. The UI thread only positions the overlay and draws cached markers.
+The scanner reads entity-list chunks and falls back to individual pointer reads when a block cannot be read as a whole. It reads only the required entity fields instead of requiring a large contiguous object read. Entity snapshots refresh every 250 ms; the view matrix refreshes independently at approximately 60 Hz.
 
-## Hostile NPC filter
+## NPC detection
 
-The whitelist currently includes the concrete client RTTI types found in the supplied client DLL:
+Hostile types included in the supplied client DLL configuration:
 
+- AI NPC (generic client base class)
 - Antlion Guard
 - Barnacle
 - Manhack
 - Gargantua
+- Strider
+- Roller Mine
+- Combine Gunship
 
-Friendly Vortigaunts and generic `C_AI_BaseNPC` entities are excluded. The latter is important because a generic AI base class alone cannot safely distinguish Combine soldiers from friendly NPCs. Combine and Strider are not included until a reliable client-side type discriminator is available; they are not guessed into the hostile list.
+Friendly types included in the optional checkbox:
+
+- Vortigaunt
+- Barney
+- NPC Puppet
+
+The supplied client DLL does not expose a unique client RTTI class for every server NPC type. In particular, some entities use the generic AI base class. These are labelled **AI NPC** instead of being assigned an unsupported exact name. The filter is based on known client vtables; it cannot guarantee a perfect hostile/friendly split for every custom or generic AI entity.
+
+## Overlay controls
+
+- **Show friendly / neutral NPCs** adds the known friendly classes to the overlay.
+- **2D box** draws a screen-space rectangle around the projected bounds.
+- **3D box** projects the eight collision-bound corners and draws the twelve box edges. Edges are clipped against the camera near plane so that partially visible NPCs do not make the entire box disappear.
+- Green boxes identify the configured hostile list; blue boxes identify the friendly list.
+- The scan line reports readable entity slots, non-null pointers, client-module vtables, class matches, valid entities, and boxes currently on screen.
 
 ## Displayed data
 
-- NPC name comes from the concrete client vtable.
-- Box dimensions come from the entity collision bounds, not a fixed assumed height.
-- Health and maximum health are shown when values pass plausibility checks.
-- Weapon name is shown when the active weapon handle resolves to a known weapon vtable.
-- Armor currently displays as unavailable. The supplied client DLL does not provide a verified common armor field for all NPC types, so the overlay does not invent armor values.
+- NPC name from the recognized client class.
+- Collision-bound dimensions.
+- Health and maximum health where readable and plausible.
+- Active weapon when its handle resolves to a known weapon class.
+- Armor remains unavailable because the supplied binaries do not establish a verified common NPC armor field.
 
-## Performance
+## Internal mode
 
-Entity data is refreshed asynchronously every 250 ms. The current camera matrix is refreshed independently at approximately 60 Hz. Rendering only invalidates the overlay when marker data or position changes. Remote memory reads are not performed by the menu thread.
+The menu explains why Internal is unavailable. Source client-plugin loading is subject to module-signature checks; the Source SDK documents that unsigned plugins are not generally accepted for signed applications. An internal build would require a Valve-signed client plugin or bypassing the signature/security restrictions. This project does not disable those checks or inject code into Synergy.
 
-## Modes
+Reference: [ValveSoftware/source-sdk-2013 — Plugin module signing](https://github.com/ValveSoftware/source-sdk-2013/issues/76).
 
-External is the supported mode. Internal mode is shown as disabled because it would require in-process injection or hooks, which are outside this project's scope.
+## Scope
 
-## Safety and scope
-
-The application opens the game process with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It has no process-memory write operations, remote thread creation, DLL injection, hooks, kernel driver, network code, anti-cheat bypass, stealth features, or PvP functionality.
+The process handle requests `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. There is no `PROCESS_VM_WRITE`, remote thread creation, DLL injection, memory patching, kernel driver, network code, stealth behavior, or anti-cheat bypass.
