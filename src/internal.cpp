@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "process.hpp"
 #include "overlay.hpp"
+#include "internal_api.hpp"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -14,11 +15,22 @@
 #include <thread>
 #include <mutex>
 #include <chrono>
+#include <cstring>
+#include <cstdint>
+#include <unordered_map>
 #include <algorithm>
 #include <cmath>
 
 namespace {
+using Create9Function = IDirect3D9* (WINAPI*)(UINT);
+using Create9ExFunction = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
+using CreateDeviceFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+using CreateDeviceExFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
+using PresentFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using PresentExFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
 using EndSceneFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*);
+using ResetFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using ResetExFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 
 struct InternalFrame {
     std::vector<EntityMarker> markers;
@@ -33,18 +45,54 @@ struct Vertex {
     D3DCOLOR color;
 };
 
+struct ImportPatch {
+    void** slot = nullptr;
+    void* original = nullptr;
+    void* replacement = nullptr;
+};
+
 HINSTANCE g_module = nullptr;
+HMODULE g_d3d9Module = nullptr;
 std::atomic_bool g_stop{false};
 std::atomic_bool g_visible{true};
 std::atomic_bool g_ready{false};
+std::atomic_bool g_hookInstalled{false};
+std::atomic_bool g_deviceLost{false};
+std::atomic_bool g_endSceneObserved{false};
+std::atomic_bool g_frameRendered{false};
 std::atomic_ulong g_activeHooks{0};
+std::atomic_ulong g_presentCalls{0};
+std::atomic_ulong g_endSceneCalls{0};
+std::atomic_ulong g_deviceCreated{0};
+std::atomic_ulong g_d3d9ExDetected{0};
+std::atomic_ulong g_resetCalls{0};
+std::atomic_ulong g_entityCount{0};
+std::atomic_ulong g_lastError{0};
+std::atomic_ulong g_matrixFailureStage{0};
+std::atomic_ulong g_matrixAddress{0};
+std::atomic_ulong g_matrixRva{0};
+std::atomic_bool g_matrixValid{false};
+std::atomic_bool g_scanComplete{false};
 std::atomic<std::shared_ptr<const InternalFrame>> g_frame;
+std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> g_cachedEntities;
 std::thread g_worker;
-std::mutex g_stateMutex;
 ProcessState g_process;
+InternalSharedSettings* g_sharedSettings = nullptr;
+HANDLE g_sharedSettingsMapping = nullptr;
+std::vector<ImportPatch> g_importPatches;
+std::vector<ImportPatch> g_vtablePatches;
+std::mutex g_patchMutex;
+Create9Function g_originalCreate9 = nullptr;
+Create9ExFunction g_originalCreate9Ex = nullptr;
+CreateDeviceFunction g_originalCreateDevice = nullptr;
+CreateDeviceExFunction g_originalCreateDeviceEx = nullptr;
+PresentFunction g_originalPresent = nullptr;
+PresentExFunction g_originalPresentEx = nullptr;
 EndSceneFunction g_originalEndScene = nullptr;
-void** g_endSceneSlot = nullptr;
-std::wstring g_configPath;
+ResetFunction g_originalReset = nullptr;
+ResetExFunction g_originalResetEx = nullptr;
+InternalDiagnostics g_diagnostics{};
+
 
 std::wstring ModuleDirectory() {
     std::wstring path(32768, L'\0');
