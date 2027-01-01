@@ -190,7 +190,8 @@ void StopOverlay() {
     CloseProcess(g_process);
     SetOverlayStatus();
     SetWindowTextW(g_gameStatus, L"Game: not attached");
-    SetScanStatus({});
+    g_lastScanStatus.clear();
+    SetWindowTextW(g_scanStatus, L"NPC scan: idle");
 }
 
 void StartOverlay() {
