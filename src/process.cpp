@@ -28,19 +28,6 @@ bool ReadValue(HANDLE process, std::uintptr_t address, T& value) {
     return ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), &value, sizeof(T), &bytesRead) && bytesRead == sizeof(T);
 }
 
-bool ReadStableVector(HANDLE process, std::uintptr_t address, Vec3& value, float maximumDelta) {
-    Vec3 first{};
-    Vec3 second{};
-    if (!ReadValue(process, address, first) || !ReadValue(process, address, second)) return false;
-    if (!std::isfinite(first.x) || !std::isfinite(first.y) || !std::isfinite(first.z)) return false;
-    if (!std::isfinite(second.x) || !std::isfinite(second.y) || !std::isfinite(second.z)) return false;
-    if (std::abs(first.x - second.x) > maximumDelta ||
-        std::abs(first.y - second.y) > maximumDelta ||
-        std::abs(first.z - second.z) > maximumDelta) return false;
-    value = second;
-    return true;
-}
-
 bool ReadPointer(HANDLE process, std::uintptr_t address, std::uint32_t pointerSize, std::uintptr_t& value) {
     if (pointerSize == 4) {
         std::uint32_t result = 0;
@@ -118,7 +105,7 @@ std::wstring NpcName(std::uint64_t vtableRva, std::int32_t team, std::uint64_t w
             if (weaponVtableRva != 0) return L"Rebel Soldier";
             return L"Citizen";
         }
-        return L"Hostile AI";
+        return L"NPC";
     }
 
     switch (vtableRva) {
@@ -484,12 +471,12 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         bool friendly = listedFriendly;
         bool hostile = listedHostile;
 
-        if (hasTeam && team == 3) {
-            friendly = true;
-            hostile = false;
-        } else if (hasTeam && (team == 2 || genericAi)) {
+        if (hasTeam && team == 2) {
             friendly = false;
             hostile = true;
+        } else if (hasTeam && team == 3) {
+            friendly = true;
+            hostile = false;
         } else if (genericAi) {
             hostile = IsLikelyHostileWeapon(weaponVtableRva, config);
             friendly = false;
@@ -506,26 +493,13 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         Vec3 origin{};
         Vec3 mins{};
         Vec3 maxs{};
-        if (!ReadStableVector(state.handle, entity + config.originOffset, origin, 48.0f)) continue;
+        if (!ReadValue(state.handle, entity + config.originOffset, origin)) continue;
+        if (!ReadValue(state.handle, entity + config.collisionMinsOffset, mins)) continue;
+        if (!ReadValue(state.handle, entity + config.collisionMaxsOffset, maxs)) continue;
 
-        if (config.collisionMaxsOffset == config.collisionMinsOffset + sizeof(Vec3)) {
-            struct CollisionBounds {
-                Vec3 mins;
-                Vec3 maxs;
-            } bounds{};
-            if (!ReadValue(state.handle, entity + config.collisionMinsOffset, bounds)) continue;
-            mins = bounds.mins;
-            maxs = bounds.maxs;
-        } else {
-            if (!ReadValue(state.handle, entity + config.collisionMinsOffset, mins)) continue;
-            if (!ReadValue(state.handle, entity + config.collisionMaxsOffset, maxs)) continue;
-        }
-
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) continue;
         if (!std::isfinite(mins.x) || !std::isfinite(mins.y) || !std::isfinite(mins.z)) continue;
         if (!std::isfinite(maxs.x) || !std::isfinite(maxs.y) || !std::isfinite(maxs.z)) continue;
-        if (std::abs(origin.x) > 32768.0f || std::abs(origin.y) > 32768.0f || std::abs(origin.z) > 32768.0f) continue;
-        if (std::abs(mins.x) > 2048.0f || std::abs(mins.y) > 2048.0f || std::abs(mins.z) > 2048.0f) continue;
-        if (std::abs(maxs.x) > 2048.0f || std::abs(maxs.y) > 2048.0f || std::abs(maxs.z) > 2048.0f) continue;
         if (mins.x >= maxs.x || mins.y >= maxs.y || mins.z >= maxs.z) continue;
         if (maxs.z - mins.z < 4.0f || maxs.z - mins.z > 1200.0f) continue;
 
@@ -534,7 +508,7 @@ std::vector<WorldNpc> ReadNpcEntities(const ProcessState& state, const Config& c
         npc.origin = {origin.x, origin.y, origin.z};
         npc.mins = {mins.x, mins.y, mins.z};
         npc.maxs = {maxs.x, maxs.y, maxs.z};
-        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 0 : team;
+        const std::int32_t displayTeam = genericAi && hostile && team != 2 ? 2 : team;
         npc.name = NpcName(vtableRva, displayTeam, weaponVtableRva);
         npc.weapon = std::move(weaponName);
         npc.team = team;
@@ -625,7 +599,7 @@ std::vector<EntityMarker> ProjectNpcMarkers(const std::vector<WorldNpc>& entitie
 
         if (!hasPoint || marker.edgeCount < 4) continue;
         if (right <= left || bottom <= top) continue;
-        if (right - left < 3 || bottom - top < 6) continue;
+        if (right - left < 1 || bottom - top < 2) continue;
         if (right - left > width * 4 || bottom - top > height * 4) continue;
         if (right < 0 || left > width || bottom < 0 || top > height) continue;
 
