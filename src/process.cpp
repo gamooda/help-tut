@@ -169,7 +169,11 @@ bool AttachProcess(ProcessState& state, const Config& config) {
     state.handle = process;
     state.processId = processId;
     state.gameWindow = FindWindowForProcess(processId);
-    FindModule(processId, config.moduleName, state.moduleBase, state.moduleSize);
+    if (FindModule(processId, config.moduleName, state.moduleBase, state.moduleSize) && OffsetsConfigured(config)) {
+        state.resolvedEntityListOffset = ResolveOffset(state, config, true);
+        state.resolvedViewMatrixOffset = ResolveOffset(state, config, false);
+        state.offsetsResolved = state.resolvedEntityListOffset != 0 && state.resolvedViewMatrixOffset != 0;
+    }
     return true;
 }
 
@@ -180,11 +184,10 @@ void CloseProcess(ProcessState& state) {
 
 std::vector<EntityMarker> ReadNpcMarkers(const ProcessState& state, const Config& config, int width, int height) {
     std::vector<EntityMarker> markers;
-    if (!state.handle || state.moduleBase == 0 || !OffsetsConfigured(config) || width <= 0 || height <= 0) return markers;
+    if (!state.handle || state.moduleBase == 0 || !OffsetsConfigured(config) || !state.offsetsResolved || width <= 0 || height <= 0) return markers;
 
-    const auto entityListOffset = ResolveOffset(state, config, true);
-    const auto viewMatrixOffset = ResolveOffset(state, config, false);
-    if (entityListOffset == 0 || viewMatrixOffset == 0) return markers;
+    const auto entityListOffset = state.resolvedEntityListOffset;
+    const auto viewMatrixOffset = state.resolvedViewMatrixOffset;
 
     std::uintptr_t entityList = 0;
     if (!ReadPointer(state.handle, state.moduleBase + entityListOffset, config.pointerSize, entityList) || entityList == 0) return markers;
