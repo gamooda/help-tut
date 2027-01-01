@@ -1,70 +1,67 @@
-# SynergyOverlay 0.2.0
+# SynergyOverlay 0.3.0
 
-SynergyOverlay is a read-only external NPC overlay for local Synergy gameplay. It reads the game process with `ReadProcessMemory` and draws through a transparent, non-activating Win32 window. It does not inject code, call functions inside the game process, write game memory, install hooks, or bypass anti-cheat protections.
+SynergyOverlay is a Win32/x86 application for local/co-op Synergy PvE. One `SynergyOverlay.exe` contains the menu, external read-only process reader and explicit LoadLibrary loader. `SynergyInternal.dll` is an optional x86 Direct3D9 rendering module shipped beside the executable.
 
 ## Build
 
-Requirements: Windows 10/11, Visual Studio 2022 with the Desktop development with C++ workload, CMake 3.24 or newer.
+Requirements: Windows 10/11 x64, Visual Studio 2022 with the Desktop development with C++ workload, CMake 3.24 or newer.
 
 ```powershell
-cmake -S . -B build -A x64
+cmake -S . -B build -A Win32
 cmake --build build --config Release
 ```
 
-The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.json` next to it.
+Outputs:
+- `build/Release/SynergyOverlay.exe` (x86)
+- `build/Release/SynergyInternal.dll` (x86)
 
-## Use
+The package contains these binaries, `config.json`, and `README.md`.
 
-1. Start Synergy.
+## Modes
+
+### External
+
+External reads the 32-bit Synergy process with `ReadProcessMemory` and draws through a transparent layered window. The drawing surface is a persistent 32-bit premultiplied-alpha DIB; each frame updates its pixels and window position through one `UpdateLayeredWindow` call. DWM synchronization is requested after updates. The window is created once, and marker drawing does not use per-frame `SetWindowPos` or `WM_PAINT`.
+
+A worker reads the camera matrix once per tick and samples cached NPC origin, collision bounds and netvars in the same iteration. It publishes an immutable frame snapshot without a mutex on the render path. The target worker cadence is 4 ms (250 Hz); UI/window tracking cadence is 8 ms (125 Hz target). Actual matrix ticks/sec, marker ticks/sec, matrix age, draw age and frame time are displayed in the menu. External reading is not synchronized to the game's Present call, so actual frame alignment can still vary with game/DWM scheduling.
+
+### Internal
+
+Internal mode uses the same EXE to load `SynergyInternal.dll` into the selected Synergy PID through a conventional, explicit `OpenProcess` + `VirtualAllocEx` + `WriteProcessMemory` + `CreateRemoteThread(LoadLibraryW)` sequence. The x86 DLL hooks the Direct3D9 `EndScene` vtable entry and draws the same projected NPC markers inside the game device. It uses the shared entity scanner, class filters, netvar extraction and projection code.
+
+To use it:
+1. Start local Synergy.
 2. Launch `SynergyOverlay.exe`.
-3. The app detects Synergy automatically.
-4. The overlay appears when a valid game camera and supported live NPCs are available.
-5. Use F8 or Insert to show or hide the overlay.
+3. Select **Internal** in the mode selector.
+4. Click **Inject Internal**.
+5. Use the selected hotkey to toggle internal marker visibility.
+6. Click **Unload Internal** to restore the original D3D9 entry and unload the module.
 
-The menu includes a **Max distance** trackbar from 0 to 20000 units. A value of 0 means unlimited range. Changes apply immediately and are saved to `config.json`.
+The module status is shown in the menu. The buttons are enabled only while Internal mode is selected. If the game exits, the target process releases its DLL.
 
-## Update pipeline
+The D3D9 hook targets the D3D9 device path. A successful build does not prove runtime compatibility with every renderer/device configuration. Test Internal in a local PvE session. If the game uses a different graphics API or D3D9 device variant, hook installation can fail and the module will not report ready.
 
-- Full entity-list and class/team scan: every 500 ms.
-- Cached NPC origin and collision bounds: every worker tick.
-- View matrix: one nonblocking read per worker tick; there is no exact-equality retry loop or stale-matrix fallback.
-- Worker tick target: 4 ms (250 Hz).
-- Overlay window/UI refresh: 8 ms timer (125 Hz target).
-- Runtime statistics report matrix ticks/sec, marker ticks/sec, matrix age and projection time.
-- Screen-space smoothing is disabled.
-- Matrix, origin and collision bounds are sampled in the same worker iteration before projection.
+## Common settings
 
-The external reader is not synchronized to the game's Present call. The matrix is sanity-checked for finite and plausible values, but not delayed while waiting for an identical second read.
+- **Max distance:** 0 means unlimited; 100–20000 units otherwise. Saved in `config.json`.
+- **Friendly / neutral NPCs:** shared setting for both modes.
+- **Box style:** shared 2D or 3D selection.
+- **Hotkey:** F8 or Insert. It toggles External visibility or Internal DLL visibility through `config.json`.
+- The Internal module reloads shared settings from `config.json` while running.
 
-## Projection
+## NPC projection and data
 
-World-to-screen transformation and AABB projection use double-precision intermediate arithmetic. Each projection checks finite coordinates and positive `w > 0.01`. Edges crossing the camera near plane are clipped. NPCs beyond approximately 2600 units use a compact 2D fallback box around projected feet/head rather than unstable 3D edges. The Max distance filter uses projected forward depth and is applied only during drawing; cached NPCs are not removed by the distance setting.
+World-to-screen and AABB projection use double-precision intermediate values, validate finite coordinates and positive clip W, and clip edges against the near plane. Distant NPCs use a compact 2D fallback box to avoid unstable 3D edges. Distance filtering is applied after the cached entity scan.
 
-The Source matrix is interpreted in the existing row-major layout: X from elements 0–3, Y from 4–7 and clip W from 12–15.
+NPC classification remains strict: generic `C_AI_BaseNPC` is not automatically treated as hostile. Team, class identifiers, vtable metadata and known hostile weapons are used together. Health and armor are shown only when supported class RecvTable/netvar values pass validation; unsupported or invalid values are not displayed as numeric data. Armor is not inferred from player-only offsets.
 
-## NPC classification and netvars
+## Focus behavior
 
-The scanner uses client entity pointers, vtable/RTTI, ClientClass network names, RecvTable properties and replicated team numbers.
+External rendering and memory reading pause while the game is minimized or another application is foreground. The SynergyOverlay menu itself is permitted as the foreground application, so the overlay is not hidden while adjusting its settings. Internal rendering occurs in the game device and stops receiving EndScene calls while the game is minimized.
 
-- Team 2 is hostile.
-- Team 3 is friendly.
-- Known hostile network class names include Scanner, CityScanner, Manhack, Strider, Metropolice, Combine, Antlion, Barnacle, Gunship and RollerMine.
-- Generic `C_AI_BaseNPC` is not automatically hostile without a hostile class identifier, team 2 or a known hostile weapon.
+## Scope and restrictions
 
-Per-class RecvTable traversal looks for `m_iHealth`, `m_iMaxHealth`, `m_lifeState`, `m_iTeamNum`, `m_hActiveWeapon`, and armor properties. HP values are validated against the 1–100000 range; the guarded `0xAC` fallback is attempted only for Metrocop, Combine Soldier/Shotgunner and Vortigaunt when a class netvar does not yield a valid value. HP diagnostics show the selected offset, sample value and hasHealth result. ARM is shown only when an armor property is exposed by that NPC class; player-only armor offsets are not reused.
-
-## Labels
-
-NPC name and details are rendered on one line separated by `|`. Labels are hidden for very small boxes to reduce clutter. Vortigaunt uses its full class label.
-
-## Focus and window behavior
-
-The overlay is hidden and memory reading pauses when the game is minimized or another application is foreground. The SynergyOverlay menu is an allowed foreground window, so the distance slider can be adjusted while viewing the game. Reading resumes when the game or overlay menu becomes active.
-
-The overlay uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `HTTRANSPARENT` for `WM_NCHITTEST` and `MA_NOACTIVATE` for `WM_MOUSEACTIVATE`. A Per-Monitor V2 DPI manifest is embedded in the executable.
-
-Menu status reports `Overlay active`, `Paused: game minimized` or `Paused: other app active`.
-
-## Scope
-
-The process handle requests `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. There is no `PROCESS_VM_WRITE`, remote thread creation, DLL injection, memory patching, kernel driver, network code or anti-cheat bypass.
+- Only local or private co-op PvE Synergy.
+- Do not use in PvP, Deathmatch, Teamplay or on servers protected by anti-cheat.
+- No stealth, anti-cheat/VAC bypass, kernel drivers, network functions or remote server features.
+- Internal mode is an educational comparison of rendering smoothness against External mode, not a multiplayer advantage feature.
