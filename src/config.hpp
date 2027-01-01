@@ -28,6 +28,7 @@ struct Config {
     std::uint64_t viewRecordStride = 0;
     std::int64_t viewMatrixArrayAdjustment = 0;
     std::vector<std::uint64_t> hostileNpcVtableRvas;
+    std::vector<std::uint64_t> friendlyNpcVtableRvas;
     std::vector<std::uint64_t> weaponVtableRvas;
     float maxDistance = 5000.0f;
 };
