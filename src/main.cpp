@@ -134,7 +134,11 @@ void UpdateOverlay() {
             return TRUE;
         }, reinterpret_cast<LPARAM>(&g_process));
     }
-    if (!g_process.gameWindow) return;
+    if (!g_process.gameWindow || IsIconic(g_process.gameWindow)) {
+        RECT hiddenBounds{};
+        UpdateOverlayWindow(g_overlayWindow, hiddenBounds, {}, false);
+        return;
+    }
     RECT client{};
     if (!GetClientRect(g_process.gameWindow, &client)) return;
     POINT topLeft{client.left, client.top};
@@ -221,7 +225,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 520, 370, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
 
-    if (!g_offsetsReady) SetWindowTextW(g_offsetStatus, L"Offsets not configured");
+    SetWindowTextW(g_offsetStatus, g_offsetsReady ? L"Offsets configured in config.json" : L"Offsets not configured");
     ShowWindow(g_mainWindow, showCommand);
     UpdateWindow(g_mainWindow);
 
