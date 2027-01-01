@@ -906,6 +906,11 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
     stats.lifeStatePassed = 0;
     stats.bboxPassed = 0;
     stats.validEntities = 0;
+    stats.healthOffset = 0;
+    stats.healthSample = 0;
+    stats.healthReadCount = 0;
+    stats.healthSampleSet = false;
+    stats.healthHasValue = false;
 
     if (!state.handle) return entities;
 
