@@ -23,67 +23,108 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure x64 Release
-        run: cmake -S . -B build -A x64
+      - name: Configure Win32 x86 Release
+        run: cmake -S . -B build -A Win32
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Smoke test startup without Synergy
+      - name: Verify x86 outputs
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $process = Start-Process -FilePath "build/Release/SynergyOverlay.exe" -PassThru
-          Start-Sleep -Seconds 2
-          $process.Refresh()
-          if ($process.HasExited) { throw "SynergyOverlay exited during startup." }
-          if ($process.MainWindowHandle -eq 0) { throw "The main menu window was not created." }
-          if ($process.MainWindowTitle -ne "SynergyOverlay") { throw "Unexpected main window title: $($process.MainWindowTitle)" }
-          $null = $process.CloseMainWindow()
-          if (-not $process.WaitForExit(3000)) { Stop-Process -Id $process.Id -Force }
+          if (-not (Test-Path "build/Release/SynergyOverlay.exe")) { throw "Missing SynergyOverlay.exe" }
+          if (-not (Test-Path "build/Release/SynergyInternal.dll")) { throw "Missing SynergyInternal.dll" }
+          if ((Get-Item "build/Release/SynergyOverlay.exe").Length -lt 4096) { throw "SynergyOverlay.exe is unexpectedly small" }
+          if ((Get-Item "build/Release/SynergyInternal.dll").Length -lt 4096) { throw "SynergyInternal.dll is unexpectedly small" }
+          $cache = Get-Content "build/CMakeCache.txt" -Raw
+          if ($cache -notmatch "CMAKE_SIZEOF_VOID_P:INTERNAL=4") { throw "CMake did not configure a 32-bit build" }
 
-      - name: Package executable and config
+      - name: Smoke test menu and mode switch without Synergy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win32Smoke {
+              [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hWnd, int id);
+              [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+          }
+          "@
+          $process = Start-Process -FilePath "build/Release/SynergyOverlay.exe" -PassThru
+          try {
+            Start-Sleep -Seconds 2
+            $process.Refresh()
+            if ($process.HasExited) { throw "SynergyOverlay exited during startup without Synergy." }
+            if ($process.MainWindowHandle -eq 0) { throw "Main menu was not created." }
+            if ($process.MainWindowTitle -ne "SynergyOverlay | External") { throw "Unexpected initial mode title: $($process.MainWindowTitle)" }
+            $combo = [Win32Smoke]::GetDlgItem($process.MainWindowHandle, 1012)
+            if ($combo -eq [IntPtr]::Zero) { throw "Render mode selector was not created." }
+            [void][Win32Smoke]::SendMessage($combo, 0x014E, [IntPtr]1, [IntPtr]::Zero)
+            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr](0x00010000 -bor 1012), $combo)
+            Start-Sleep -Milliseconds 250
+            $process.Refresh()
+            if ($process.MainWindowTitle -ne "SynergyOverlay | Internal") { throw "Internal mode selection did not work." }
+            [void][Win32Smoke]::SendMessage($combo, 0x014E, [IntPtr]0, [IntPtr]::Zero)
+            [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr]1012, $combo)
+            Start-Sleep -Milliseconds 250
+            $process.Refresh()
+            if ($process.MainWindowTitle -ne "SynergyOverlay | External") { throw "External mode selection did not work." }
+          } finally {
+            if (-not $process.HasExited) {
+              $null = $process.CloseMainWindow()
+              if (-not $process.WaitForExit(3000)) { Stop-Process -Id $process.Id -Force }
+            }
+          }
+
+      - name: Package x86 application
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $package = Join-Path $PWD "package"
           New-Item -ItemType Directory -Force -Path $package | Out-Null
           Copy-Item "build/Release/SynergyOverlay.exe" $package
+          Copy-Item "build/Release/SynergyInternal.dll" $package
           Copy-Item "config.json" $package
+          Copy-Item "README.md" $package
           Compress-Archive -Path (Join-Path $package "*") -DestinationPath "synergy_overlay.zip" -Force
-          if (-not (Test-Path "synergy_overlay.zip")) { throw "Package archive was not created" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $PWD "synergy_overlay.zip"))
+          try {
+            $names = @($archive.Entries | ForEach-Object FullName)
+            foreach ($required in @("SynergyOverlay.exe", "SynergyInternal.dll", "config.json", "README.md")) {
+              if ($names -notcontains $required) { throw "Missing package entry: $required" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SynergyOverlay-${{ github.sha }}
+          name: SynergyOverlay-Win32-${{ github.sha }}
           path: |
             build/Release/SynergyOverlay.exe
+            build/Release/SynergyInternal.dll
             config.json
+            README.md
             synergy_overlay.zip
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish initial GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
-          if ($releases -notcontains "v0.2.0") {
-            gh release create v0.2.0 synergy_overlay.zip build/Release/SynergyOverlay.exe --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.2.0" --notes "Use nonblocking matrix reads, 4 ms live snapshots, double precision projection with far-distance fallback, adjustable maximum distance, health diagnostics and focus-aware pause."
-          } else {
-            gh release upload v0.2.0 synergy_overlay.zip build/Release/SynergyOverlay.exe --repo $env:GITHUB_REPOSITORY --clobber
-          }
 
       - name: Publish tagged GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
-          files: synergy_overlay.zip
-          generate_release_notes: true
+          files: |
+            synergy_overlay.zip
+            build/Release/SynergyOverlay.exe
+            build/Release/SynergyInternal.dll
+          generate_release_notes: false
+          body: |
+            SynergyOverlay 0.3.0 Win32/x86.
+            One x86 executable provides External and Internal modes. The x86 D3D9 module is shipped beside it.
+            Intended only for local/co-op PvE Synergy. Not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functionality.
           make_latest: true
-
