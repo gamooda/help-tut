@@ -13,6 +13,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <shellscalingapi.h>
 #include <utility>
 
 namespace {
@@ -83,9 +84,11 @@ void SetScanStatus(const ScanStats& stats) {
     } else if (!stats.entityListRead) {
         swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
     } else {
-        swprintf_s(text, L"NPC scan: slots %d | pointers %d | module vtables %d | hostile %d | friendly %d | valid %d | boxes %d",
-            stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.hostileMatches,
-            stats.friendlyMatches, stats.validEntities, stats.projectedEntities);
+        swprintf_s(text, L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP %d | ARM %d",
+            stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.classMatches,
+            stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.hostileMatches,
+            stats.friendlyMatches, stats.validEntities, stats.projectedEntities,
+            stats.clientClasses, stats.netvarHealth, stats.netvarArmor);
     }
 
     const std::wstring value(text);
@@ -95,42 +98,70 @@ void SetScanStatus(const ScanStats& stats) {
     }
 }
 
-std::vector<EntityMarker> StabilizeMarkers(
-    const std::vector<EntityMarker>& previous,
-    const std::vector<EntityMarker>& current,
-    int width,
-    int height) {
-    std::vector<EntityMarker> result = current;
-    const LONG maxDelta = static_cast<LONG>(std::max(width, height) / 5);
+void OverlayWorker() {
+    using clock = std::chrono::steady_clock;
+    auto nextEntityScan = clock::now();
+    auto nextFrame = clock::now();
+    auto lastGoodMatrixTime = clock::time_point{};
+    bool hasGoodMatrix = false;
+    float lastGoodMatrix[16]{};
+    std::vector<CachedNpc> cachedEntities;
+    ScanStats scanStats{};
 
-    for (auto& marker : result) {
-        const auto previousIt = std::find_if(previous.begin(), previous.end(),
-            [&](const EntityMarker& value) { return value.identity == marker.identity; });
-        if (previousIt == previous.end() || marker.edgeCount != previousIt->edgeCount) continue;
+    while (!g_workerStop.load()) {
+        const auto now = clock::now();
+        float matrix[16]{};
+        bool matrixValid = ReadWorldToScreenMatrix(g_process, g_config, matrix);
 
-        LONG largestDelta = 0;
-        for (std::size_t point = 0; point < marker.edgeCount; ++point) {
-            largestDelta = std::max(largestDelta, std::abs(marker.edges[point].x - previousIt->edges[point].x));
-            largestDelta = std::max(largestDelta, std::abs(marker.edges[point].y - previousIt->edges[point].y));
-        }
-        if (largestDelta > maxDelta) continue;
-
-        for (std::size_t point = 0; point < marker.edgeCount; ++point) {
-            marker.edges[point].x = static_cast<LONG>(std::lround(
-                static_cast<double>(marker.edges[point].x) * 0.78 +
-                static_cast<double>(previousIt->edges[point].x) * 0.22));
-            marker.edges[point].y = static_cast<LONG>(std::lround(
-                static_cast<double>(marker.edges[point].y) * 0.78 +
-                static_cast<double>(previousIt->edges[point].y) * 0.22));
+        if (matrixValid) {
+            std::copy(std::begin(matrix), std::end(matrix), std::begin(lastGoodMatrix));
+            lastGoodMatrixTime = now;
+            hasGoodMatrix = true;
+        } else if (hasGoodMatrix && now - lastGoodMatrixTime <= std::chrono::milliseconds(45)) {
+            std::copy(std::begin(lastGoodMatrix), std::end(lastGoodMatrix), std::begin(matrix));
+            matrixValid = true;
         }
 
-        marker.bounds.left = static_cast<LONG>(std::lround(marker.bounds.left * 0.78 + previousIt->bounds.left * 0.22));
-        marker.bounds.top = static_cast<LONG>(std::lround(marker.bounds.top * 0.78 + previousIt->bounds.top * 0.22));
-        marker.bounds.right = static_cast<LONG>(std::lround(marker.bounds.right * 0.78 + previousIt->bounds.right * 0.22));
-        marker.bounds.bottom = static_cast<LONG>(std::lround(marker.bounds.bottom * 0.78 + previousIt->bounds.bottom * 0.22));
+        if (now >= nextEntityScan) {
+            cachedEntities = ScanNpcEntities(g_process, g_config, g_showFriendlyNpc.load(), scanStats);
+            nextEntityScan = now + std::chrono::milliseconds(500);
+        }
+
+        if (matrixValid) {
+            const int width = g_overlayWidth.load();
+            const int height = g_overlayHeight.load();
+
+            if (width > 0 && height > 0) {
+                const auto snapshots = ReadCachedNpcSnapshots(g_process, g_config, cachedEntities, scanStats);
+                auto markers = ProjectNpcMarkers(snapshots, matrix, width, height);
+                scanStats.matrixValid = true;
+                scanStats.projectedEntities = static_cast<std::int32_t>(markers.size());
+
+                std::lock_guard<std::mutex> lock(g_markersMutex);
+                g_latestMarkers = std::move(markers);
+                g_latestScanStats = scanStats;
+            } else {
+                std::lock_guard<std::mutex> lock(g_markersMutex);
+                g_latestMarkers.clear();
+                scanStats.matrixValid = true;
+                scanStats.projectedEntities = 0;
+                scanStats.validEntities = 0;
+                g_latestScanStats = scanStats;
+            }
+        } else if (!hasGoodMatrix || now - lastGoodMatrixTime > std::chrono::milliseconds(120)) {
+            std::lock_guard<std::mutex> lock(g_markersMutex);
+            g_latestMarkers.clear();
+            scanStats.matrixValid = false;
+            scanStats.projectedEntities = 0;
+            scanStats.validEntities = 0;
+            g_latestScanStats = scanStats;
+        }
+
+        nextFrame += std::chrono::milliseconds(8);
+        const auto afterWork = clock::now();
+        if (nextFrame <= afterWork) nextFrame = afterWork + std::chrono::milliseconds(2);
+        std::this_thread::sleep_until(nextFrame);
     }
-
-    return result;
 }
 
 void OverlayWorker() {
@@ -290,12 +321,9 @@ void RegisterSelectedHotkey() {
 }
 
 bool IsGameForeground() {
-    if (!g_process.gameWindow || !IsWindow(g_process.gameWindow)) return false;
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground) return false;
-    DWORD foregroundProcessId = 0;
-    GetWindowThreadProcessId(foreground, &foregroundProcessId);
-    return foregroundProcessId == g_process.processId;
+    return g_process.gameWindow &&
+        IsWindow(g_process.gameWindow) &&
+        !IsIconic(g_process.gameWindow);
 }
 
 void UpdateOverlay() {
@@ -323,7 +351,7 @@ void UpdateOverlay() {
         if (g_overlayWindow && IsWindowVisible(g_overlayWindow)) ShowWindow(g_overlayWindow, SW_HIDE);
 
         if (g_gameWasForeground) {
-            SetWindowTextW(g_offsetStatus, L"Overlay paused while another application is active");
+            SetWindowTextW(g_offsetStatus, L"Overlay paused while the game window is minimized or unavailable");
             g_gameWasForeground = false;
         }
 
@@ -475,6 +503,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
     g_offsetsReady = LoadConfig(configPath, g_config) && OffsetsConfigured(g_config);
 
