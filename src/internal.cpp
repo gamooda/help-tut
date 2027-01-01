@@ -190,14 +190,19 @@ void AddText(std::vector<Vertex>& vertices, const std::wstring& text, float x, f
     }
 }
 
-void RenderFrame(IDirect3DDevice9* device) {
-    if (!g_visible.load(std::memory_order_acquire)) return;
+bool RenderFrame(IDirect3DDevice9* device) {
+    if (!g_visible.load(std::memory_order_acquire) ||
+        g_deviceLost.load(std::memory_order_acquire)) return false;
     auto frame = g_frame.load(std::memory_order_acquire);
-    if (!frame || frame->markers.empty()) return;
+    if (!frame || frame->markers.empty()) return false;
+    if (FAILED(device->TestCooperativeLevel())) return false;
 
     IDirect3DStateBlock9* state = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &state))) return;
-    state->Capture();
+    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &state)) || !state) return false;
+    if (FAILED(state->Capture())) {
+        state->Release();
+        return false;
+    }
 
     device->SetVertexShader(nullptr);
     device->SetPixelShader(nullptr);
@@ -251,19 +256,20 @@ void RenderFrame(IDirect3DDevice9* device) {
         }
     }
 
+    bool drew = false;
     if (!lines.empty()) {
-        device->DrawPrimitiveUP(D3DPT_LINELIST, static_cast<UINT>(lines.size() / 2),
-            lines.data(), sizeof(Vertex));
+        drew = SUCCEEDED(device->DrawPrimitiveUP(D3DPT_LINELIST,
+            static_cast<UINT>(lines.size() / 2), lines.data(), sizeof(Vertex))) || drew;
     }
     if (!text.empty()) {
-        device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(text.size() / 3),
-            text.data(), sizeof(Vertex));
+        drew = SUCCEEDED(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST,
+            static_cast<UINT>(text.size() / 3), text.data(), sizeof(Vertex))) || drew;
     }
 
     state->Apply();
     state->Release();
+    return drew;
 }
-
 HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
     g_activeHooks.fetch_add(1, std::memory_order_acq_rel);
     if (!g_stop.load(std::memory_order_acquire)) RenderFrame(device);
