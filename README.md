@@ -45,14 +45,14 @@ The supplied client DLL does not expose a separate client RTTI type for every se
 
 ## Stability and focus
 
-The camera matrix is sampled twice and rejected when the two reads disagree. A last-known-good matrix is retained briefly during transient camera updates. Entity snapshots refresh every 250 ms, while projection is refreshed independently at approximately 120 Hz. Small changes between consecutive projected boxes are smoothed.
+The camera matrix is sampled once per frame to avoid rejecting valid camera movement. A last-known-good matrix is retained briefly during transient memory updates. Entity snapshots refresh every 250 ms, while projection is refreshed independently at approximately 120 Hz. Small changes between consecutive projected boxes are smoothed.
 
 The overlay is visible only while the Synergy process owns the foreground window. It is hidden on Alt+Tab, when the game is minimized, or when no valid live NPC boxes are available. The transparent window is created only after in-game entities have been detected, so the main menu does not trigger overlay rendering.
 
 ## Displayed data
 
 - NPC label based on the verified class or generic AI team/weapon classification.
-- Health is shown only when a positive client-side value is available.
+- Health is shown only when a positive client-side value is available. A zero value does not remove the NPC box because the client health field may be unavailable or stale for some NPC classes; living-state filtering is performed separately.
 - Active weapon is shown when its entity handle resolves to a known weapon class.
 - Armor displays as unavailable. The supplied binaries do not establish a verified common NPC armor field, so the app does not reuse the player-only armor offset.
 - Maximum health is not displayed; the previous offset produced invalid values.
