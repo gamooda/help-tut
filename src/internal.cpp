@@ -369,9 +369,7 @@ void StopInternal() {
     g_stop.store(true, std::memory_order_release);
     RemoveEndSceneHook();
     if (g_worker.joinable()) g_worker.join();
-    for (int attempt = 0; attempt < 200 && g_activeHooks.load(std::memory_order_acquire) != 0; ++attempt) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    while (g_activeHooks.load(std::memory_order_acquire) != 0) Sleep(1);
     g_originalEndScene = nullptr;
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
