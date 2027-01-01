@@ -1,118 +1,152 @@
 #include "overlay.hpp"
 
+#include <windows.h>
+#include <dwmapi.h>
+#include <gdiplus.h>
 #include <algorithm>
+#include <cstring>
 #include <string>
 
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "dwmapi.lib")
+
 namespace {
-std::vector<EntityMarker> g_markers;
-RECT g_lastBounds{};
-bool g_hasBounds = false;
-BoxStyle g_boxStyle = BoxStyle::ThreeD;
-HPEN g_hostilePen = nullptr;
-HPEN g_friendlyPen = nullptr;
-HBRUSH g_backgroundBrush = nullptr;
-HFONT g_font = nullptr;
+ULONG_PTR g_gdiplusToken = 0;
+HDC g_surfaceDc = nullptr;
+HBITMAP g_surfaceBitmap = nullptr;
+HGDIOBJ g_previousBitmap = nullptr;
+void* g_surfaceBits = nullptr;
+int g_surfaceWidth = 0;
+int g_surfaceHeight = 0;
+bool g_windowVisible = false;
 
-bool SameRect(const RECT& a, const RECT& b) {
-    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
-}
+bool EnsureSurface(int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    if (g_surfaceBitmap && g_surfaceWidth == width && g_surfaceHeight == height) return true;
 
-bool SameMarkers(const std::vector<EntityMarker>& left, const std::vector<EntityMarker>& right) {
-    if (left.size() != right.size()) return false;
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        if (!SameRect(left[index].bounds, right[index].bounds)) return false;
-        if (left[index].edgeCount != right[index].edgeCount) return false;
-        if (left[index].name != right[index].name) return false;
-        if (left[index].details != right[index].details) return false;
-        if (left[index].friendly != right[index].friendly) return false;
-        if (left[index].use2D != right[index].use2D) return false;
-        if (left[index].showLabel != right[index].showLabel) return false;
-        for (std::size_t point = 0; point < left[index].edgeCount; ++point) {
-            if (left[index].edges[point].x != right[index].edges[point].x ||
-                left[index].edges[point].y != right[index].edges[point].y) return false;
-        }
+    if (g_surfaceDc && g_previousBitmap) SelectObject(g_surfaceDc, g_previousBitmap);
+    if (g_surfaceBitmap) DeleteObject(g_surfaceBitmap);
+    g_surfaceBitmap = nullptr;
+    g_surfaceBits = nullptr;
+    g_surfaceWidth = 0;
+    g_surfaceHeight = 0;
+
+    if (!g_surfaceDc) {
+        g_surfaceDc = CreateCompatibleDC(nullptr);
+        if (!g_surfaceDc) return false;
     }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    g_surfaceBitmap = CreateDIBSection(g_surfaceDc, &info, DIB_RGB_COLORS, &g_surfaceBits, nullptr, 0);
+    if (!g_surfaceBitmap || !g_surfaceBits) return false;
+
+    g_previousBitmap = SelectObject(g_surfaceDc, g_surfaceBitmap);
+    g_surfaceWidth = width;
+    g_surfaceHeight = height;
     return true;
 }
 
-void DrawOutlinedText(HDC dc, const std::wstring& text, RECT rect, COLORREF foreground) {
+void DrawTextOutlined(Gdiplus::Graphics& graphics, const std::wstring& text,
+    const Gdiplus::RectF& rect, Gdiplus::Font& font, Gdiplus::StringFormat& format,
+    Gdiplus::Color foreground) {
     if (text.empty()) return;
-    SetTextColor(dc, RGB(0, 0, 0));
-    OffsetRect(&rect, -1, 0);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    OffsetRect(&rect, 2, 0);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    OffsetRect(&rect, -1, -1);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    OffsetRect(&rect, 0, 2);
-    SetTextColor(dc, foreground);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    Gdiplus::SolidBrush shadow(Gdiplus::Color(230, 0, 0, 0));
+    Gdiplus::SolidBrush brush(foreground);
+    Gdiplus::RectF shadowRect = rect;
+    shadowRect.X -= 1.0f;
+    graphics.DrawString(text.c_str(), -1, &font, shadowRect, &format, &shadow);
+    shadowRect.X += 2.0f;
+    graphics.DrawString(text.c_str(), -1, &font, shadowRect, &format, &shadow);
+    shadowRect.X -= 1.0f;
+    shadowRect.Y -= 1.0f;
+    graphics.DrawString(text.c_str(), -1, &font, shadowRect, &format, &shadow);
+    shadowRect.Y += 2.0f;
+    graphics.DrawString(text.c_str(), -1, &font, shadowRect, &format, &shadow);
+    graphics.DrawString(text.c_str(), -1, &font, rect, &format, &brush);
+}
+
+void RenderMarkers(const std::vector<EntityMarker>& markers, BoxStyle style, int width, int height) {
+    std::memset(g_surfaceBits, 0, static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
+
+    Gdiplus::Bitmap bitmap(width, height, width * 4, PixelFormat32bppPARGB,
+        static_cast<BYTE*>(g_surfaceBits));
+    Gdiplus::Graphics graphics(&bitmap);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+    Gdiplus::Pen hostile(Gdiplus::Color(255, 90, 220, 150), 2.0f);
+    Gdiplus::Pen friendly(Gdiplus::Color(255, 70, 160, 255), 2.0f);
+    Gdiplus::FontFamily family(L"Segoe UI");
+    Gdiplus::Font font(&family, 14.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    for (const auto& marker : markers) {
+        Gdiplus::Pen& pen = marker.friendly ? friendly : hostile;
+        const Gdiplus::REAL left = static_cast<Gdiplus::REAL>(marker.bounds.left);
+        const Gdiplus::REAL top = static_cast<Gdiplus::REAL>(marker.bounds.top);
+        const Gdiplus::REAL boxWidth = static_cast<Gdiplus::REAL>(marker.bounds.right - marker.bounds.left);
+        const Gdiplus::REAL boxHeight = static_cast<Gdiplus::REAL>(marker.bounds.bottom - marker.bounds.top);
+
+        if (style == BoxStyle::TwoD || marker.use2D) {
+            graphics.DrawRectangle(&pen, left, top, boxWidth, boxHeight);
+        } else {
+            for (std::size_t point = 0; point + 1 < marker.edgeCount; point += 2) {
+                graphics.DrawLine(&pen,
+                    static_cast<Gdiplus::REAL>(marker.edges[point].x),
+                    static_cast<Gdiplus::REAL>(marker.edges[point].y),
+                    static_cast<Gdiplus::REAL>(marker.edges[point + 1].x),
+                    static_cast<Gdiplus::REAL>(marker.edges[point + 1].y));
+            }
+        }
+
+        if (marker.showLabel) {
+            std::wstring label = marker.name;
+            if (!marker.details.empty()) label += L"  |  " + marker.details;
+            Gdiplus::RectF labelRect(
+                left - 180.0f,
+                top - 23.0f,
+                std::max(360.0f, boxWidth + 360.0f),
+                20.0f);
+            DrawTextOutlined(graphics, label, labelRect, font, format,
+                marker.friendly ? Gdiplus::Color(255, 110, 190, 255) : Gdiplus::Color(255, 242, 246, 255));
+        }
+    }
 }
 
 LRESULT CALLBACK OverlayProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCHITTEST) return HTTRANSPARENT;
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (message == WM_ERASEBKGND) return 1;
-
     if (message == WM_PAINT) {
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        RECT client{};
-        GetClientRect(window, &client);
-
-        if (g_backgroundBrush) FillRect(dc, &client, g_backgroundBrush);
-
-        SetBkMode(dc, TRANSPARENT);
-        HGDIOBJ oldFont = g_font ? SelectObject(dc, g_font) : nullptr;
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-
-        for (const auto& marker : g_markers) {
-            HPEN selectedPen = marker.friendly ? g_friendlyPen : g_hostilePen;
-            HGDIOBJ oldPen = selectedPen ? SelectObject(dc, selectedPen) : nullptr;
-
-            if (g_boxStyle == BoxStyle::TwoD || marker.use2D) {
-                Rectangle(dc, marker.bounds.left, marker.bounds.top, marker.bounds.right, marker.bounds.bottom);
-            } else {
-                for (std::size_t point = 0; point + 1 < marker.edgeCount; point += 2) {
-                    MoveToEx(dc, marker.edges[point].x, marker.edges[point].y, nullptr);
-                    LineTo(dc, marker.edges[point + 1].x, marker.edges[point + 1].y);
-                }
-            }
-
-            if (oldPen) SelectObject(dc, oldPen);
-
-            if (marker.showLabel) {
-                std::wstring label = marker.name;
-                if (!marker.details.empty()) label += L"  |  " + marker.details;
-                RECT labelRect = marker.bounds;
-                labelRect.left -= 180;
-                labelRect.right += 180;
-                labelRect.top -= 22;
-                labelRect.bottom = labelRect.top + 18;
-                DrawOutlinedText(dc, label, labelRect, marker.friendly ? RGB(110, 190, 255) : RGB(242, 246, 255));
-            }
-        }
-
-        SelectObject(dc, oldBrush);
-        if (oldFont) SelectObject(dc, oldFont);
-        EndPaint(window, &paint);
+        ValidateRect(window, nullptr);
         return 0;
     }
-
     if (message == WM_DESTROY) {
-        if (g_hostilePen) DeleteObject(g_hostilePen);
-        if (g_friendlyPen) DeleteObject(g_friendlyPen);
-        if (g_backgroundBrush) DeleteObject(g_backgroundBrush);
-        if (g_font) DeleteObject(g_font);
-        g_hostilePen = nullptr;
-        g_friendlyPen = nullptr;
-        g_backgroundBrush = nullptr;
-        g_font = nullptr;
-        g_markers.clear();
-        g_hasBounds = false;
+        if (g_surfaceDc && g_previousBitmap) SelectObject(g_surfaceDc, g_previousBitmap);
+        if (g_surfaceBitmap) DeleteObject(g_surfaceBitmap);
+        if (g_surfaceDc) DeleteDC(g_surfaceDc);
+        g_surfaceDc = nullptr;
+        g_surfaceBitmap = nullptr;
+        g_previousBitmap = nullptr;
+        g_surfaceBits = nullptr;
+        g_surfaceWidth = 0;
+        g_surfaceHeight = 0;
+        if (g_gdiplusToken) Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+        g_windowVisible = false;
         return 0;
     }
-
     return DefWindowProcW(window, message, wParam, lParam);
 }
 }
@@ -130,6 +164,9 @@ bool CreateOverlayWindow(HINSTANCE instance, HWND& window) {
         registered = true;
     }
 
+    Gdiplus::GdiplusStartupInput startupInput;
+    if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &startupInput, nullptr) != Gdiplus::Ok) return false;
+
     window = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"SynergyOverlayWindow",
@@ -142,40 +179,45 @@ bool CreateOverlayWindow(HINSTANCE instance, HWND& window) {
         nullptr
     );
 
-    if (!window) return false;
+    if (!window) {
+        Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+        return false;
+    }
 
-    g_hostilePen = CreatePen(PS_SOLID, 2, RGB(90, 220, 150));
-    g_friendlyPen = CreatePen(PS_SOLID, 2, RGB(70, 160, 255));
-    g_backgroundBrush = CreateSolidBrush(RGB(0, 0, 0));
-    g_font = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    SetLayeredWindowAttributes(window, RGB(0, 0, 0), 255, LWA_COLORKEY);
     return true;
 }
 
 void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<EntityMarker>& markers, bool visible, BoxStyle style) {
     if (!window) return;
 
-    const bool markersChanged = !SameMarkers(g_markers, markers);
-    const bool styleChanged = g_boxStyle != style;
-    if (markersChanged) g_markers = markers;
-    if (styleChanged) g_boxStyle = style;
-
-    if (!visible || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
-        if (IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
-        g_hasBounds = false;
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (!visible || width <= 0 || height <= 0) {
+        if (g_windowVisible) ShowWindow(window, SW_HIDE);
+        g_windowVisible = false;
         return;
     }
 
-    if (!g_hasBounds || !SameRect(g_lastBounds, bounds) || !IsWindowVisible(window)) {
-        SetWindowPos(window, HWND_TOPMOST, bounds.left, bounds.top,
-            bounds.right - bounds.left, bounds.bottom - bounds.top,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(window, nullptr, FALSE);
-        g_lastBounds = bounds;
-        g_hasBounds = true;
-    }
+    if (!EnsureSurface(width, height)) return;
+    RenderMarkers(markers, style, width, height);
 
-    if (markersChanged || styleChanged) InvalidateRect(window, nullptr, FALSE);
+    POINT destination{bounds.left, bounds.top};
+    POINT source{0, 0};
+    SIZE size{width, height};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return;
+
+    const BOOL updated = UpdateLayeredWindow(window, screenDc, &destination, &size,
+        g_surfaceDc, &source, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screenDc);
+
+    if (updated) {
+        if (!g_windowVisible) {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            g_windowVisible = true;
+        }
+        DwmFlush();
+    }
 }
