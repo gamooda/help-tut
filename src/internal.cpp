@@ -583,14 +583,15 @@ bool InstallFactoryHooks() {
         return false;
     }
 
-    bool patched = false;
+    bool factoryHooked = false;
+    bool deviceHooked = false;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snapshot != INVALID_HANDLE_VALUE) {
         MODULEENTRY32W entry{};
         entry.dwSize = sizeof(entry);
         if (Module32FirstW(snapshot, &entry)) {
             do {
-                if (PatchModuleImports(entry.hModule, entry.modBaseSize)) patched = true;
+                if (PatchModuleImports(entry.hModule, entry.modBaseSize)) factoryHooked = true;
             } while (Module32NextW(snapshot, &entry));
         }
         CloseHandle(snapshot);
@@ -598,6 +599,7 @@ bool InstallFactoryHooks() {
 
     const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
     const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
+
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
     windowClass.lpfnWndProc = DefWindowProcW;
@@ -610,35 +612,33 @@ bool InstallFactoryHooks() {
     if (create9) {
         IDirect3D9* d3d = create9(D3D_SDK_VERSION);
         if (d3d) {
-            PatchFactory(d3d, false);
-            if (probeWindow && ProbeExistingDevice(d3d, probeWindow, false)) patched = true;
+            factoryHooked = PatchFactory(d3d, false) || factoryHooked;
+            if (probeWindow && ProbeExistingDevice(d3d, probeWindow, false)) deviceHooked = true;
             d3d->Release();
-            patched = true;
         }
     }
 
     if (create9Ex) {
         IDirect3D9Ex* d3dEx = nullptr;
         if (SUCCEEDED(create9Ex(D3D_SDK_VERSION, &d3dEx)) && d3dEx) {
-            PatchFactory(d3dEx, true);
-            if (probeWindow && ProbeExistingDevice(d3dEx, probeWindow, true)) patched = true;
+            factoryHooked = PatchFactory(d3dEx, true) || factoryHooked;
+            if (probeWindow && ProbeExistingDevice(d3dEx, probeWindow, true)) deviceHooked = true;
             d3dEx->Release();
-            patched = true;
         }
     }
 
     if (probeWindow) DestroyWindow(probeWindow);
     UnregisterClassW(windowClass.lpszClassName, g_module);
 
-    if (patched) {
-        g_hookInstalled.store(true, std::memory_order_release);
-        g_lastError.store(0, std::memory_order_release);
-    } else {
+    if (deviceHooked) g_hookInstalled.store(true, std::memory_order_release);
+    if (!factoryHooked && !deviceHooked) {
         g_lastError.store(2, std::memory_order_release);
+        return false;
     }
-    return patched;
-}
 
+    g_lastError.store(deviceHooked ? 0 : 3, std::memory_order_release);
+    return true;
+}
 bool RestorePatches(std::vector<ImportPatch>& patches) {
     bool success = true;
     std::lock_guard<std::mutex> lock(g_patchMutex);
