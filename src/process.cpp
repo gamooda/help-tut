@@ -605,7 +605,7 @@ std::unordered_map<std::string, ClientClassInfo> ReadClientClassMetadata(
     if (!FindClientInterfaceRegistry(process, state, config, registry) ||
         !ResolveClientInterfaceObject(process, state, registry, interfaceObject)) return result;
 
-    const std::uintptr_t head = ReadClientClassHead(process, state, config, interfaceObject);
+    const std::uintptr_t head = ReadClientClassHead(process, state, interfaceObject);
     if (head < 0x10000) return result;
 
     std::unordered_set<std::uintptr_t> visitedClasses;
