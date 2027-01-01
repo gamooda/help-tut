@@ -64,8 +64,8 @@ std::uintptr_t ResolveRemoteFunction(DWORD processId, const wchar_t* sourceModul
         return 0;
     }
 
-    const wchar_t* ownerName = std::filesystem::path(ownerPath).filename().c_str();
-    std::uintptr_t remoteOwner = FindModule(processId, ownerName);
+    const std::wstring ownerName = std::filesystem::path(ownerPath).filename().wstring();
+    std::uintptr_t remoteOwner = FindModule(processId, ownerName.c_str());
     if (!remoteOwner) {
         if (loaded) FreeLibrary(localModule);
         return 0;
