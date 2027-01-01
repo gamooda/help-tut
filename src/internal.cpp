@@ -417,6 +417,7 @@ bool RenderAtPresent(IDirect3DDevice9* device) {
     if (FAILED(device->BeginScene())) return false;
     const bool drew = RenderFrame(device);
     if (g_originalEndScene) g_originalEndScene(device);
+    else device->EndScene();
     g_frameRendered.store(drew, std::memory_order_release);
     return drew;
 }
