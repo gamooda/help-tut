@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "process.hpp"
 #include "overlay.hpp"
+#include "injector.hpp"
 
 #include <windows.h>
 #include <filesystem>
@@ -29,6 +30,9 @@ constexpr int ID_FRIENDLY = 1008;
 constexpr int ID_BOX_STYLE = 1009;
 constexpr int ID_DISTANCE_SLIDER = 1010;
 constexpr int ID_DISTANCE_VALUE = 1011;
+constexpr int ID_RENDER_MODE = 1012;
+constexpr int ID_INJECT_INTERNAL = 1013;
+constexpr int ID_UNLOAD_INTERNAL = 1014;
 constexpr int HOTKEY_ID = 2001;
 
 HWND g_mainWindow = nullptr;
@@ -41,6 +45,10 @@ HWND g_friendlyCheck = nullptr;
 HWND g_boxStyleCombo = nullptr;
 HWND g_distanceSlider = nullptr;
 HWND g_distanceValue = nullptr;
+HWND g_renderModeCombo = nullptr;
+HWND g_internalStatus = nullptr;
+HWND g_injectButton = nullptr;
+HWND g_unloadButton = nullptr;
 HWND g_overlayWindow = nullptr;
 HINSTANCE g_instance = nullptr;
 Config g_config;
@@ -49,6 +57,9 @@ bool g_offsetsReady = false;
 bool g_overlayRunning = false;
 bool g_overlayVisible = true;
 bool g_gameWasForeground = false;
+bool g_internalMode = false;
+bool g_internalLoaded = false;
+bool g_internalVisible = true;
 UINT g_hotkey = VK_F8;
 std::atomic_bool g_workerStop{true};
 std::atomic_bool g_workerPaused{false};
@@ -80,6 +91,8 @@ std::wstring g_lastScanStatus;
 std::chrono::steady_clock::time_point g_nextAttachTry{};
 std::chrono::steady_clock::time_point g_nextWindowRefresh{};
 std::wstring g_configPath;
+std::wstring g_internalDllPath;
+std::chrono::steady_clock::time_point g_nextInternalPoll{};
 
 std::wstring ExecutableDirectory() {
     std::wstring path(32768, L'\0');
@@ -135,13 +148,17 @@ void StopRenderThread() {
 }
 
 void SetOverlayStatus() {
-    const wchar_t* state = !g_overlayRunning ? L"Waiting for Synergy" :
-        (g_overlayVisible ? L"Automatic overlay enabled" : L"Overlay hidden");
+    const wchar_t* mode = g_internalMode ? L"Internal" : L"External";
+    const wchar_t* state = g_internalMode ?
+        (g_internalVisible ? L"Internal visible" : L"Internal hidden") :
+        (!g_overlayRunning ? L"Waiting for Synergy" : (g_overlayVisible ? L"External visible" : L"External hidden"));
     const wchar_t* box = g_boxStyleSelection.load() == 0 ? L"2D" : L"3D";
     const wchar_t* friendly = g_showFriendlyNpc.load() ? L"friendly ON" : L"friendly OFF";
     const wchar_t* key = g_hotkey == VK_INSERT ? L"Insert" : L"F8";
-    const std::wstring text = std::wstring(state) + L" | " + box + L" | " + friendly + L" | " + key;
-    SetWindowTextW(g_overlayStatus, text.c_str());
+    const std::wstring text = std::wstring(L"Mode: ") + mode + L" | " + state + L" | " + box + L" | " + friendly + L" | " + key;
+    if (g_overlayStatus) SetWindowTextW(g_overlayStatus, text.c_str());
+    if (g_mainWindow) SetWindowTextW(g_mainWindow, g_internalMode ?
+        L"SynergyOverlay | Internal" : L"SynergyOverlay | External");
 }
 
 void SetScanStatus(const ScanStats& stats) {
@@ -177,15 +194,15 @@ void UpdateDistanceValue() {
     if (g_distanceValue) SetWindowTextW(g_distanceValue, value.c_str());
 }
 
-void SaveMaxDistance() {
+void SaveConfigValue(const std::string& key, const std::string& updated) {
     if (g_configPath.empty()) return;
     std::ifstream input(g_configPath, std::ios::binary);
     if (!input) return;
     std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    const std::string key = "\"max_distance\"";
-    const auto keyPosition = json.find(key);
+    const std::string token = "\""+ key + "\"";
+    const auto keyPosition = json.find(token);
     if (keyPosition == std::string::npos) return;
-    const auto colon = json.find(':', keyPosition + key.size());
+    const auto colon = json.find(':', keyPosition + token.size());
     if (colon == std::string::npos) return;
     std::size_t begin = colon + 1;
     while (begin < json.size() && std::isspace(static_cast<unsigned char>(json[begin]))) ++begin;
@@ -193,7 +210,6 @@ void SaveMaxDistance() {
     while (end < json.size() && json[end] != ',' && json[end] != '}' &&
         !std::isspace(static_cast<unsigned char>(json[end]))) ++end;
     if (begin == end) return;
-    const std::string updated = std::to_string(static_cast<int>(std::lround(g_maxDistance.load())));
     json.replace(begin, end - begin, updated);
     const std::wstring temporaryPath = g_configPath + L".tmp";
     {
@@ -206,6 +222,10 @@ void SaveMaxDistance() {
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
+void SaveMaxDistance() {
+    SaveConfigValue("max_distance", std::to_string(static_cast<int>(std::lround(g_maxDistance.load()))));
+}
+
 void UpdateDistanceFromControl(bool save) {
     if (!g_distanceSlider) return;
     const int position = static_cast<int>(SendMessageW(g_distanceSlider, TBM_GETPOS, 0, 0));
@@ -213,7 +233,7 @@ void UpdateDistanceFromControl(bool save) {
     g_maxDistance.store(distance);
     g_config.maxDistance = distance;
     UpdateDistanceValue();
-    if (save) SaveMaxDistance();
+    if (save || g_internalMode) SaveMaxDistance();
 }
 
 void OverlayWorker() {
