@@ -18,48 +18,37 @@ The executable is written to `build/Release/SynergyOverlay.exe`. Keep `config.js
 1. Start the same Synergy build whose DLL files were used to derive the configuration.
 2. Launch `SynergyOverlay.exe`.
 3. Select **Find Synergy game**.
-4. Check that the menu reports **DLL offsets verified**.
+4. Check that the menu reports **DLL layout verified**.
 5. Select **Start overlay**. Use F8 or Insert to show or hide the overlay.
 
-The project is configured for the uploaded 32-bit Synergy DLL build. Before reading entity data it validates the client and engine interface vtables and the relevant virtual method addresses. A different game build is rejected instead of being read with stale offsets.
+The app scans the client entity array on a worker thread and refreshes the view matrix separately. The UI thread only positions the overlay and draws cached markers.
 
-## Verified client layout
+## Hostile NPC filter
 
-All values below are RVAs relative to the loaded module base, unless identified as an entity-relative field.
+The whitelist currently includes the concrete client RTTI types found in the supplied client DLL:
 
-| Item | Value |
-|---|---:|
-| Client entity-list interface object | `client.dll + 0x8A5314` |
-| Client entity-list vtable | `client.dll + 0x742594` |
-| `GetClientEntity` virtual slot | `3` |
-| `GetClientEntity` implementation | `client.dll + 0x47C5F0` |
-| Entity array start | `client.dll + 0x895304` |
-| Entity entry stride | `0x10` |
-| Highest entity index | `client.dll + 0x8A5338` |
-| Absolute origin field | entity + `0x278` |
+- Antlion Guard
+- Barnacle
+- Manhack
+- Gargantua
 
-The entity list is read from the client module's array and each entry is checked against the known NPC vtable RVAs extracted from this build's RTTI. The configured classes are `C_AI_BaseNPC`, `C_NPC_AntlionGuard`, `C_NPC_Barnacle`, `C_NPC_Gargantua`, `C_NPC_Manhack`, `C_NPC_Puppet`, and `C_NPC_Vortigaunt`.
+Friendly Vortigaunts and generic `C_AI_BaseNPC` entities are excluded. The latter is important because a generic AI base class alone cannot safely distinguish Combine soldiers from friendly NPCs. Combine and Strider are not included until a reliable client-side type discriminator is available; they are not guessed into the hostile list.
 
-## Verified engine view layout
+## Displayed data
 
-| Item | Value |
-|---|---:|
-| Engine client interface object | `engine.dll + 0x7F8E44` |
-| Engine client vtable | `engine.dll + 0x604414` |
-| `WorldToScreenMatrix` virtual slot | `36` |
-| `WorldToScreenMatrix` implementation | `engine.dll + 0x38F7A0` |
-| View-root global pointer | `engine.dll + 0x6BDB88` |
-| View-root vtable validation offset | `0x34` |
-| Expected view-root method | `engine.dll + 0x390390` |
-| View count field | root + `0xE8` |
-| View array pointer field | root + `0xDC` |
-| Single-view matrix field | root + `0x9C` |
-| View record stride | `0x18C` |
-| Multi-view matrix adjustment | `-0x44` |
+- NPC name comes from the concrete client vtable.
+- Box dimensions come from the entity collision bounds, not a fixed assumed height.
+- Health and maximum health are shown when values pass plausibility checks.
+- Weapon name is shown when the active weapon handle resolves to a known weapon vtable.
+- Armor currently displays as unavailable. The supplied client DLL does not provide a verified common armor field for all NPC types, so the overlay does not invent armor values.
 
-## Compatibility and verification
+## Performance
 
-The offsets and vtable RVAs were derived from the supplied `client.dll` and `engine.dll` files. The executable validates selected interface pointers before use. The CI smoke test confirms application startup and menu creation, but it cannot substitute for a live test inside the user's Synergy session. NPC class coverage is limited to the RTTI classes listed above.
+Entity data is refreshed asynchronously every 250 ms. The current camera matrix is refreshed independently at approximately 60 Hz. Rendering only invalidates the overlay when marker data or position changes. Remote memory reads are not performed by the menu thread.
+
+## Modes
+
+External is the supported mode. Internal mode is shown as disabled because it would require in-process injection or hooks, which are outside this project's scope.
 
 ## Safety and scope
 
