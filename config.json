@@ -11,6 +11,7 @@
   "collision_maxs_offset": "0x1E0",
   "health_offset": "0xAC",
   "max_health_offset": "0xFD0",
+  "armor_offset": "0x0",
   "active_weapon_offset": "0xF88",
   "engine_view_root_rva": "0x6BDB88",
   "view_root_vtable_check_offset": "0x34",
@@ -53,5 +54,5 @@
     "0x78CF34",
     "0x7A8084"
   ],
-  "max_distance": 5000.0
+  "max_distance": 5000
 }
