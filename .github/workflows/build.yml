@@ -23,6 +23,19 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      - name: Smoke test startup without Synergy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $process = Start-Process -FilePath "build/Release/SynergyOverlay.exe" -PassThru
+          Start-Sleep -Seconds 2
+          $process.Refresh()
+          if ($process.HasExited) { throw "SynergyOverlay exited during startup." }
+          if ($process.MainWindowHandle -eq 0) { throw "The main menu window was not created." }
+          if ($process.MainWindowTitle -ne "SynergyOverlay") { throw "Unexpected main window title: $($process.MainWindowTitle)" }
+          $null = $process.CloseMainWindow()
+          if (-not $process.WaitForExit(3000)) { Stop-Process -Id $process.Id -Force }
+
       - name: Package executable and config
         shell: pwsh
         run: |
