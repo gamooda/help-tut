@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "process.hpp"
+#include "overlay.hpp"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -355,11 +356,12 @@ void InternalWorker() {
     CloseProcess(g_process);
 }
 
-void InitializeInternal() {
+DWORD WINAPI InitializeThread(LPVOID) {
     if (InstallEndSceneHook()) {
         g_worker = std::thread(InternalWorker);
         g_ready.store(true, std::memory_order_release);
     }
+    return 0;
 }
 
 void StopInternal() {
@@ -369,7 +371,7 @@ void StopInternal() {
     for (int attempt = 0; attempt < 200 && g_activeHooks.load(std::memory_order_acquire) != 0; ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    g_frame.store({}, std::memory_order_release);
+    g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);
 }
 }
@@ -387,11 +389,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
         DisableThreadLibraryCalls(instance);
-        HANDLE thread = CreateThread(nullptr, 0,
-            [](LPVOID) -> DWORD {
-                InitializeInternal();
-                return 0;
-            }, nullptr, 0, nullptr);
+        HANDLE thread = CreateThread(nullptr, 0, InitializeThread, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stop.store(true, std::memory_order_release);
