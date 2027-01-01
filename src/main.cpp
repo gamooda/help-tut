@@ -111,7 +111,7 @@ public:
 };
 
 SnapshotExchange g_snapshotExchange;
-std::atomic<ScanStats> g_latestStats;
+std::atomic<ScanStats> g_latestStats{ScanStats{}};
 std::atomic_bool g_renderStop{true};
 std::thread g_renderThread;
 std::atomic<std::uint64_t> g_renderVersion{0};
@@ -148,24 +148,24 @@ void PublishSnapshot(std::vector<EntityMarker> markers, const ScanStats& stats) 
 }
 
 void PublishRenderFrame(const RECT& bounds, bool visible) {
-    g_renderVersion.fetch_add(1, std::memory_order_acq_rel);
-    g_renderLeft.store(bounds.left, std::memory_order_relaxed);
+    g_renderVersion.fetch_add(1, std::memory_order_seq_cst);
+    g_renderLeft.store(bounds.left, std::memory_order_seq_cst);
     g_renderTop.store(bounds.top, std::memory_order_relaxed);
     g_renderRight.store(bounds.right, std::memory_order_relaxed);
     g_renderBottom.store(bounds.bottom, std::memory_order_relaxed);
     g_renderVisible.store(visible, std::memory_order_relaxed);
     g_renderStyle.store(static_cast<int>(SelectedBoxStyle()), std::memory_order_relaxed);
-    g_renderVersion.fetch_add(1, std::memory_order_release);
+    g_renderVersion.fetch_add(1, std::memory_order_seq_cst);
 }
 
 void OverlayRenderThread() {
     std::uint64_t lastRenderVersion = 0;
     std::uint64_t lastSnapshotVersion = 0;
-    while (!g_renderStop.load(std::memory_order_acquire)) {
+    while (!g_renderStop.load(std::memory_order_seq_cst)) {
         const std::uint64_t versionStart = g_renderVersion.load(std::memory_order_acquire);
         if (versionStart != 0 && (versionStart & 1) == 0 && g_overlayWindow) {
             RECT bounds{
-                g_renderLeft.load(std::memory_order_relaxed),
+                g_renderLeft.load(std::memory_order_seq_cst),
                 g_renderTop.load(std::memory_order_relaxed),
                 g_renderRight.load(std::memory_order_relaxed),
                 g_renderBottom.load(std::memory_order_relaxed)
