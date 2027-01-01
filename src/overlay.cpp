@@ -1,6 +1,7 @@
 #include "overlay.hpp"
 
 #include <windows.h>
+#include <unknwn.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <algorithm>
