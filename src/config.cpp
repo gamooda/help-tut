@@ -115,6 +115,10 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.friendlyNpcVtableRvas = ReadNumberArray(json, "friendly_npc_vtable_rvas");
     config.weaponVtableRvas = ReadNumberArray(json, "weapon_vtable_rvas");
     config.maxDistance = FloatNumber(ReadValue(json, "max_distance"), config.maxDistance);
+    config.showFriendlyNpc = ReadValue(json, "show_friendly") == "true";
+    config.internalVisible = ReadValue(json, "internal_visible") != "false";
+    config.boxStyle = static_cast<std::int32_t>(Number(ReadValue(json, "box_style"), config.boxStyle));
+    config.hotkey = static_cast<std::int32_t>(Number(ReadValue(json, "hotkey"), config.hotkey));
     return true;
 }
 
