@@ -100,6 +100,8 @@ std::vector<ImportPatch> g_vtablePatches;
 std::mutex g_patchMutex;
 Create9Function g_originalCreate9 = nullptr;
 Create9ExFunction g_originalCreate9Ex = nullptr;
+Create9Function g_exportCreate9 = nullptr;
+Create9ExFunction g_exportCreate9Ex = nullptr;
 CreateDeviceFunction g_originalCreateDevice = nullptr;
 CreateDeviceExFunction g_originalCreateDeviceEx = nullptr;
 PresentFunction g_originalPresent = nullptr;
@@ -108,8 +110,10 @@ EndSceneFunction g_originalEndScene = nullptr;
 ResetFunction g_originalReset = nullptr;
 ResetExFunction g_originalResetEx = nullptr;
 InternalDiagnostics g_diagnostics{};
-InternalDiagnosticsSharedBlock* g_diagnosticsBlock = nullptr;
+InternalDiagnosticsHeader* g_diagnosticsBlock = nullptr;
+SIZE_T g_diagnosticsMappedSize = 0;
 HANDLE g_diagnosticsMapping = nullptr;
+std::atomic<unsigned long> g_diagnosticsLoggedSlots{0};
 
 
 
@@ -125,44 +129,51 @@ bool AttachDiagnosticsMapping() {
         return false;
     }
 
-    auto* block = static_cast<InternalDiagnosticsSharedBlock*>(
-        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(InternalDiagnosticsSharedBlock)));
-    if (!block) {
+    const SIZE_T requiredSize = kDiagnosticsRequiredSize;
+    auto* header = static_cast<InternalDiagnosticsHeader*>(
+        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, requiredSize));
+    if (!header) {
         const DWORD error = GetLastError();
         CloseHandle(mapping);
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics MapViewOfFile failed name=%ls size=%llu error=%lu",
-            name, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)), error);
+            "Diagnostics MapViewOfFile failed name=%ls required_size=%llu error=%lu",
+            name, static_cast<unsigned long long>(requiredSize), error);
         return false;
     }
 
-    if (block->magic != kDiagnosticsMagic || block->version != kDiagnosticsVersion ||
-        block->size < sizeof(InternalDiagnosticsSharedBlock)) {
+    if (!IsInternalDiagnosticsLayoutValid(header, requiredSize)) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics mapping invalid name=%ls address=%p size=%lu magic=0x%08lX version=%lu expected_size=%llu",
-            name, block, block->size, block->magic, block->version,
-            static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)));
-        UnmapViewOfFile(block);
+            "Diagnostics mapping invalid name=%ls base=%p mapped_size=%llu magic=0x%08lX version=%lu total_size=%lu slot_count=%lu slot_stride=%lu required_size=%llu",
+            name, header, static_cast<unsigned long long>(requiredSize), header->magic, header->version,
+            header->totalSize, header->slotCount, header->slotStride,
+            static_cast<unsigned long long>(kDiagnosticsRequiredSize));
+        UnmapViewOfFile(header);
         CloseHandle(mapping);
         return false;
     }
 
     g_diagnosticsMapping = mapping;
-    g_diagnosticsBlock = block;
+    g_diagnosticsBlock = header;
+    g_diagnosticsMappedSize = requiredSize;
+    InternalDiagnostics* slot0 = GetInternalDiagnosticsSlot(header, requiredSize, 0);
+    InternalDiagnostics* slot1 = GetInternalDiagnosticsSlot(header, requiredSize, 1);
+    InternalDiagnostics* slot2 = GetInternalDiagnosticsSlot(header, requiredSize, 2);
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "Diagnostics mapping attached name=%ls address=%p size=%llu owner=DLL pid=%lu",
-        name, block, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)),
-        GetCurrentProcessId());
-    return true;
+        "Diagnostics mapping attached name=%ls base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slots=%p,%p,%p owner=DLL pid=%lu",
+        name, header, static_cast<unsigned long long>(g_diagnosticsMappedSize),
+        header->slotCount, header->slotStride, slot0, slot1, slot2, GetCurrentProcessId());
+    return slot0 && slot1 && slot2;
 }
 
 void CloseDiagnosticsMapping() {
     if (g_diagnosticsBlock) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics mapping released owner=DLL address=%p size=%llu",
-            g_diagnosticsBlock, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)));
+            "Diagnostics mapping released owner=DLL base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu",
+            g_diagnosticsBlock, static_cast<unsigned long long>(g_diagnosticsMappedSize),
+            g_diagnosticsBlock->slotCount, g_diagnosticsBlock->slotStride);
         UnmapViewOfFile(g_diagnosticsBlock);
         g_diagnosticsBlock = nullptr;
+        g_diagnosticsMappedSize = 0;
     }
     if (g_diagnosticsMapping) {
         CloseHandle(g_diagnosticsMapping);
@@ -197,30 +208,71 @@ InternalDiagnostics BuildDiagnosticsSnapshot() {
     return diagnostics;
 }
 
+
 void PublishDiagnosticsSnapshot() {
-    InternalDiagnosticsSharedBlock* block = g_diagnosticsBlock;
-    if (!block) return;
-    if (block->magic != kDiagnosticsMagic || block->version != kDiagnosticsVersion ||
-        block->size < sizeof(InternalDiagnosticsSharedBlock)) {
+    InternalDiagnosticsHeader* header = g_diagnosticsBlock;
+    const SIZE_T mappedSize = g_diagnosticsMappedSize;
+    if (!header) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics publish disabled: invalid shared block address=%p size=%lu magic=0x%08lX version=%lu expected_size=%llu",
-            block, block->size, block->magic, block->version,
-            static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)));
+            "Diagnostics write skipped: header is null mapped_size=%llu",
+            static_cast<unsigned long long>(mappedSize));
+        return;
+    }
+    if (!IsInternalDiagnosticsLayoutValid(header, mappedSize)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics write skipped: invalid layout base=%p mapped_size=%llu magic=0x%08lX version=%lu total_size=%lu slot_count=%lu slot_stride=%lu",
+            header, static_cast<unsigned long long>(mappedSize), header->magic, header->version,
+            header->totalSize, header->slotCount, header->slotStride);
         CloseDiagnosticsMapping();
         return;
     }
 
-    const LONG sequence = InterlockedIncrement(&block->sequence);
-    if ((sequence & 1) == 0) {
-        InterlockedIncrement(&block->sequence);
+    const LONG sequence = InterlockedCompareExchange(&header->sequence, 0, 0);
+    if ((sequence & 1) != 0) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics write skipped: seqlock busy base=%p sequence=%ld",
+            header, sequence);
+        return;
     }
-    const LONG active = InterlockedCompareExchange(&block->activeBuffer, 0, 0);
-    const LONG next = active >= 0 && active < 3 ? (active + 1) % 3 : 0;
+
+    const LONG active = InterlockedCompareExchange(&header->activeSlot, 0, 0);
+    if (active < 0 || active >= static_cast<LONG>(header->slotCount)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics write skipped: active slot invalid base=%p active=%ld slot_count=%lu",
+            header, active, header->slotCount);
+        return;
+    }
+
+    InterlockedExchange(&header->sequence, sequence + 1);
+    const std::uint32_t next = (static_cast<std::uint32_t>(active) + 1u) % header->slotCount;
+    InternalDiagnostics* slot = GetInternalDiagnosticsSlot(header, mappedSize, next);
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(header);
+    const auto slotAddress = reinterpret_cast<std::uintptr_t>(slot);
+    const auto mappedEnd = baseAddress + mappedSize;
+    const bool slotInside = slot && slotAddress >= baseAddress &&
+        slotAddress <= mappedEnd - sizeof(InternalDiagnostics);
+    if (!slotInside) {
+        InterlockedExchange(&header->sequence, sequence + 2);
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics write blocked: slot outside mapping base=%p mapped_size=%llu slot_index=%u slot=%p slot_count=%lu slot_stride=%lu",
+            header, static_cast<unsigned long long>(mappedSize), next, slot,
+            header->slotCount, header->slotStride);
+        return;
+    }
+
     const InternalDiagnostics snapshot = BuildDiagnosticsSnapshot();
-    std::memcpy(&block->buffers[next], &snapshot, sizeof(snapshot));
+    const unsigned long mask = 1ul << next;
+    const unsigned long logged = g_diagnosticsLoggedSlots.fetch_or(mask, std::memory_order_acq_rel);
+    if ((logged & mask) == 0) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics slot write base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slot_index=%u address=%p",
+            header, static_cast<unsigned long long>(mappedSize), header->slotCount,
+            header->slotStride, next, slot);
+    }
+    std::memcpy(slot, &snapshot, sizeof(snapshot));
     MemoryBarrier();
-    InterlockedExchange(&block->activeBuffer, next);
-    InterlockedIncrement(&block->sequence);
+    InterlockedExchange(&header->activeSlot, static_cast<LONG>(next));
+    InterlockedExchange(&header->sequence, sequence + 2);
 }
 
 const char* ExceptionName(DWORD code) {
@@ -1124,7 +1176,13 @@ bool RemoveHooks() {
 
 
 void InternalWorker() {
-    synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker started");
+    if (!g_diagnosticsBlock || !IsInternalDiagnosticsLayoutValid(g_diagnosticsBlock, g_diagnosticsMappedSize)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "InternalWorker not started: diagnostics mapping is unavailable or invalid base=%p mapped_size=%llu",
+            g_diagnosticsBlock, static_cast<unsigned long long>(g_diagnosticsMappedSize));
+        return;
+    }
+    synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker started with validated diagnostics mapping");
     Config config;
     g_configPath = (std::filesystem::path(ModuleDirectory()) / L"config.json").wstring();
     const bool configLoaded = LoadConfig(g_configPath, config);
@@ -1314,7 +1372,15 @@ void InternalWorker() {
 DWORD WINAPI InitializeThread(LPVOID) {
     synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread started");
     try {
-        AttachDiagnosticsMapping();
+        if (!AttachDiagnosticsMapping()) {
+            g_lastError.store(96, std::memory_order_release);
+            g_ready.store(false, std::memory_order_release);
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "Initialization aborted: diagnostics mapping invalid; no hooks or workers will start");
+            RemoveExceptionFilter();
+            FreeLibraryAndExitThread(g_module, 0);
+            return 0;
+        }
         LogTargetModules();
         const bool hooksInstalled = InstallFactoryHooks();
         if (!hooksInstalled) {

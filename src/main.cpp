@@ -423,13 +423,17 @@ void UpdateDistanceFromControl(bool save) {
 
 void FullScanWorker() {
     using clock = std::chrono::steady_clock;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    constexpr auto scanInterval = std::chrono::milliseconds(2500);
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "External full scan worker started interval_ms=%llu priority=idle render_worker_separate=1",
+        static_cast<unsigned long long>(scanInterval.count()));
     auto nextScan = clock::now();
 
     while (!g_scanWorkerStop.load(std::memory_order_acquire)) {
         if (g_workerPaused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            nextScan = clock::now() + std::chrono::milliseconds(500);
+            nextScan = clock::now() + scanInterval;
             continue;
         }
 
@@ -459,8 +463,8 @@ void FullScanWorker() {
         if (freshStats.scanClassificationMs > 2.0)
             WriteSpikeLog(L"full_scan", freshStats.scanClassificationMs, L"entity_classification");
 
-        nextScan += std::chrono::milliseconds(500);
-        if (nextScan <= scanEnd) nextScan = scanEnd + std::chrono::milliseconds(500);
+        nextScan += scanInterval;
+        if (nextScan <= scanEnd) nextScan = scanEnd + scanInterval;
         std::this_thread::sleep_until(nextScan);
     }
 }
@@ -1141,7 +1145,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
-        "SynergyOverlay 0.3.3 starting injector_bits=%u",
+        "SynergyOverlay 0.3.4 starting injector_bits=%u",
         static_cast<unsigned int>(sizeof(void*) * 8));
     timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();

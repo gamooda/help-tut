@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-v0.3.3-${{ github.ref }}
+  group: ${{ github.workflow }}-v0.3.4-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -52,6 +52,29 @@ jobs:
           }
           if ((Get-PeMachine "build/Release/SynergyOverlay.exe") -ne 0x14C) { throw "SynergyOverlay.exe is not x86." }
           if ((Get-PeMachine "build/Release/SynergyInternal.dll") -ne 0x14C) { throw "SynergyInternal.dll is not x86." }
+
+      - name: Verify diagnostics shared-memory layout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $header = Get-Content "src/internal_api.hpp" -Raw
+          $injector = Get-Content "src/injector.cpp" -Raw
+          $internal = Get-Content "src/internal.cpp" -Raw
+          foreach ($token in @("totalSize", "slotCount", "slotStride", "kDiagnosticsRequiredSize", "GetInternalDiagnosticsSlot")) {
+            if (-not $header.Contains($token)) { throw "Missing diagnostics layout token: $token" }
+          }
+          if ($header.Contains("InternalDiagnosticsSharedBlock") -or $header.Contains("SynergyOverlay033.Diagnostics")) {
+            throw "Legacy diagnostics layout/name remains."
+          }
+          if (-not $injector.Contains("MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, requiredSize)")) {
+            throw "Injector does not map the complete diagnostics layout."
+          }
+          if (-not $internal.Contains("Diagnostics write blocked: slot outside mapping")) {
+            throw "DLL slot boundary guard is missing."
+          }
+          if (-not $internal.Contains("Initialization aborted: diagnostics mapping invalid")) {
+            throw "DLL may start workers without a valid diagnostics mapping."
+          }
 
       - name: Smoke test menu and mode switch without Synergy
         shell: pwsh
@@ -215,7 +238,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish SynergyOverlay 0.3.3
+      - name: Publish SynergyOverlay 0.3.4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
@@ -224,15 +247,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
           if ($LASTEXITCODE -ne 0) { throw "Unable to list releases" }
-          if ($releases -contains "v0.3.3") {
-            gh release upload v0.3.3 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
+          if ($releases -contains "v0.3.4") {
+            gh release upload v0.3.4 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create v0.3.3 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.3" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
+            gh release create v0.3.4 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.4" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
           }
           if ($LASTEXITCODE -ne 0) { throw "Release publish failed" }
 
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.3'
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.4'
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
@@ -242,7 +265,7 @@ jobs:
             build/Release/SynergyInternal.dll
           generate_release_notes: false
           body: |
-            SynergyOverlay 0.3.3 Win32/x86.
+            SynergyOverlay 0.3.4 Win32/x86.
             One x86 executable provides External and Internal modes. The x86 D3D9/D3D9Ex module is shipped beside it.
             Intended only for local/co-op PvE Synergy. Not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functionality.
           make_latest: true

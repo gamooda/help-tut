@@ -1088,7 +1088,7 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
                 previous->second.processId != state.processId ||
                 previous->second.clientBase != state.clientBase ||
                 previous->second.vtableRva != entry.vtableRva ||
-                snapshotNow - previous->second.updated > std::chrono::milliseconds(120)) continue;
+                snapshotNow - previous->second.updated > std::chrono::milliseconds(250)) continue;
             mins = previous->second.mins;
             maxs = previous->second.maxs;
             ++stats.boundsReused;
