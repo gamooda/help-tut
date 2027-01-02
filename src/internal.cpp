@@ -634,7 +634,8 @@ void DescribeAddressModule(const void* address, wchar_t* output, size_t capacity
     else wcscpy_s(output, capacity, L"unknown");
 }
 
-bool PatchSlot(void** slot, void* replacement, void** original, std::vector<ImportPatch>& collection) {
+bool PatchSlot(void** slot, void* replacement, void** original, std::vector<ImportPatch>& collection,
+    const char* factoryName = nullptr, const void* exportAddress = nullptr) {
     if (!slot || !replacement || (reinterpret_cast<std::uintptr_t>(slot) % alignof(void*)) != 0 ||
         !IsReadableAddress(slot, sizeof(void*)) || !IsExecutableAddress(replacement)) {
         synergylog::Write(g_module, L"SynergyInternal.log",
@@ -682,6 +683,11 @@ bool PatchSlot(void** slot, void* replacement, void** original, std::vector<Impo
     synergylog::Write(g_module, L"SynergyInternal.log",
         "hook installed slot=%p old=%p new=%p old_protect=0x%08lX protection_restored=%u error=%lu",
         slot, current, replacement, previousProtection, restored ? 1u : 0u, restoreError);
+    if (factoryName) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "factory export IAT hook function=%s export=%p slot=%p old=%p new=%p protect=0x%08lX restored=%u",
+            factoryName, exportAddress, slot, current, replacement, previousProtection, restored ? 1u : 0u);
+    }
     return restored != FALSE;
 }
 
@@ -747,13 +753,18 @@ bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
     wchar_t modulePath[1024]{};
     DescribeAddressModule(table, modulePath, _countof(modulePath));
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "device=%p vtable=%p module=%ls ex=%u Present[index=17]=%u EndScene[index=42]=%u Reset[index=16]=%u PresentEx[index=121]=%u ResetEx[index=132]=%u",
+        "device hooks device=%p vtable=%p module=%ls ex=%u Present[index=17]=%u EndScene[index=42]=%u Reset[index=16]=%u PresentEx[index=121]=%u ResetEx[index=132]=%u original_present=%p original_end_scene=%p original_reset=%p original_present_ex=%p original_reset_ex=%p",
         device, table, modulePath, isEx ? 1u : 0u, present ? 1u : 0u,
-        endScene ? 1u : 0u, reset ? 1u : 0u, presentEx ? 1u : 0u, resetEx ? 1u : 0u);
+        endScene ? 1u : 0u, reset ? 1u : 0u, presentEx ? 1u : 0u, resetEx ? 1u : 0u,
+        OriginalForVtable(device, 17, reinterpret_cast<void*>(g_originalPresent)),
+        OriginalForVtable(device, 42, reinterpret_cast<void*>(g_originalEndScene)),
+        OriginalForVtable(device, 16, reinterpret_cast<void*>(g_originalReset)),
+        isEx ? OriginalForVtable(device, 121, reinterpret_cast<void*>(g_originalPresentEx)) : nullptr,
+        isEx ? OriginalForVtable(device, 132, reinterpret_cast<void*>(g_originalResetEx)) : nullptr);
     return installed;
 }
 
-bool PatchFactory(IDirect3D9* d3d, bool isEx) {
+bool PatchFactory(IDirect3D9* d3d, bool isEx, const char* source) {
     if (!d3d) return false;
     void** table = *reinterpret_cast<void***>(d3d);
     wchar_t modulePath[1024]{};
@@ -766,8 +777,8 @@ bool PatchFactory(IDirect3D9* d3d, bool isEx) {
             reinterpret_cast<void**>(&g_originalCreateDeviceEx));
     }
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "factory hook object=%p vtable=%p module=%ls ex=%u CreateDevice[index=16]=%u CreateDeviceEx[index=20]=%u",
-        d3d, table, modulePath, isEx ? 1u : 0u,
+        "factory hook source=%s object=%p vtable=%p module=%ls ex=%u CreateDevice[index=16]=%u CreateDeviceEx[index=20]=%u",
+        source ? source : "unknown", d3d, table, modulePath, isEx ? 1u : 0u,
         createDevice ? 1u : 0u, createDeviceEx ? 1u : 0u);
     return isEx ? (createDevice && createDeviceEx) : createDevice;
 }
@@ -778,9 +789,10 @@ IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
     static std::atomic<unsigned long> calls{0};
     const unsigned long call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (call <= 5) synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 callback #%lu", call);
-    const Create9Function original = g_originalCreate9;
+    const Create9Function original = g_originalCreate9 ? g_originalCreate9 : g_exportCreate9;
     IDirect3D9* result = original ? original(sdkVersion) : nullptr;
-    if (result && !g_stop.load(std::memory_order_acquire)) PatchFactory(result, false);
+    if (result && !g_stop.load(std::memory_order_acquire))
+        PatchFactory(result, false, "IAT Direct3DCreate9 wrapper callback");
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return result;
@@ -792,9 +804,10 @@ HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
     const unsigned long factoryCall = g_d3d9ExDetected.fetch_add(1, std::memory_order_relaxed) + 1;
     if (factoryCall <= 5) synergylog::Write(g_module, L"SynergyInternal.log",
         "Direct3DCreate9Ex callback #%lu", factoryCall);
-    const Create9ExFunction original = g_originalCreate9Ex;
+    const Create9ExFunction original = g_originalCreate9Ex ? g_originalCreate9Ex : g_exportCreate9Ex;
     const HRESULT status = original ? original(sdkVersion, result) : D3DERR_NOTAVAILABLE;
-    if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire)) PatchFactory(*result, true);
+    if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire))
+        PatchFactory(*result, true, "IAT Direct3DCreate9Ex wrapper callback");
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return status;
@@ -811,7 +824,10 @@ HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEV
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, device) : D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
         const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
-        synergylog::Write(g_module, L"SynergyInternal.log", "CreateDevice callback #%lu device=%p", count, *device);
+        void** deviceTable = IsReadableAddress(*device, sizeof(void*)) ? *reinterpret_cast<void***>(*device) : nullptr;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "CreateDevice callback #%lu status=0x%08lX device=%p vtable=%p",
+            count, static_cast<unsigned long>(status), *device, deviceTable);
         if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, false);
     }
     LeaveHook();
@@ -832,7 +848,10 @@ HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3
         D3DERR_NOTAVAILABLE;
     if (SUCCEEDED(status) && device && *device) {
         const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
-        synergylog::Write(g_module, L"SynergyInternal.log", "CreateDeviceEx callback #%lu device=%p", count, *device);
+        void** deviceTable = IsReadableAddress(*device, sizeof(void*)) ? *reinterpret_cast<void***>(*device) : nullptr;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "CreateDeviceEx callback #%lu status=0x%08lX device=%p vtable=%p",
+            count, static_cast<unsigned long>(status), *device, deviceTable);
         if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, true);
     }
     LeaveHook();
@@ -998,25 +1017,21 @@ bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
             }
             if (!replacement) continue;
             auto** slot = reinterpret_cast<void**>(&slots[thunk].u1.Function);
-            if (std::strcmp(name, "Direct3DCreate9") == 0 &&
-                g_create9IatHooks.load(std::memory_order_acquire) == 0 &&
-                *slot != reinterpret_cast<void*>(&HookDirect3DCreate9)) {
-                g_originalCreate9 = reinterpret_cast<Create9Function>(*slot);
-            }
-            if (std::strcmp(name, "Direct3DCreate9Ex") == 0 &&
-                g_create9ExIatHooks.load(std::memory_order_acquire) == 0 &&
-                *slot != reinterpret_cast<void*>(&HookDirect3DCreate9Ex)) {
-                g_originalCreate9Ex = reinterpret_cast<Create9ExFunction>(*slot);
-            }
-            if (PatchSlot(slot, replacement, original, g_importPatches)) {
+            const bool isCreate9 = std::strcmp(name, "Direct3DCreate9") == 0;
+            const void* exportAddress = isCreate9 ?
+                reinterpret_cast<const void*>(g_exportCreate9) :
+                reinterpret_cast<const void*>(g_exportCreate9Ex);
+            void* previousValue = *slot;
+            if (PatchSlot(slot, replacement, original, g_importPatches, name, exportAddress)) {
                 found = true;
-                if (std::strcmp(name, "Direct3DCreate9") == 0)
+                if (isCreate9)
                     g_create9IatHooks.fetch_add(1, std::memory_order_relaxed);
-                else if (std::strcmp(name, "Direct3DCreate9Ex") == 0)
+                else
                     g_create9ExIatHooks.fetch_add(1, std::memory_order_relaxed);
                 synergylog::Write(g_module, L"SynergyInternal.log",
-                    "IAT hook module=%p function=%s slot=%p original=%p replacement=%p",
-                    module, name, slot, *original, replacement);
+                    "IAT factory route module=%p function=%s export=%p slot=%p original=%p previous=%p replacement=%p",
+                    module, name, exportAddress, slot, original ? *original : previousValue,
+                    previousValue, replacement);
             }
         }
     }
@@ -1043,13 +1058,14 @@ bool InstallFactoryHooks() {
         "d3d9.dll base=0x%08lX size=0x%08lX",
         static_cast<unsigned long>(d3dBase), static_cast<unsigned long>(d3dSize));
 
-    const auto create9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
-    const auto create9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
-    if (create9) g_originalCreate9 = create9;
-    if (create9Ex) g_originalCreate9Ex = create9Ex;
+    g_exportCreate9 = reinterpret_cast<Create9Function>(GetProcAddress(g_d3d9Module, "Direct3DCreate9"));
+    g_exportCreate9Ex = reinterpret_cast<Create9ExFunction>(GetProcAddress(g_d3d9Module, "Direct3DCreate9Ex"));
+    const bool create9Executable = IsExecutableAddress(reinterpret_cast<void*>(g_exportCreate9));
+    const bool create9ExExecutable = IsExecutableAddress(reinterpret_cast<void*>(g_exportCreate9Ex));
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "GetProcAddress Direct3DCreate9=%p Direct3DCreate9Ex=%p",
-        reinterpret_cast<void*>(create9), reinterpret_cast<void*>(create9Ex));
+        "d3d9 export Direct3DCreate9 address=%p executable=%u; Direct3DCreate9Ex address=%p executable=%u",
+        reinterpret_cast<void*>(g_exportCreate9), create9Executable ? 1u : 0u,
+        reinterpret_cast<void*>(g_exportCreate9Ex), create9ExExecutable ? 1u : 0u);
 
     bool factoryHooked = false;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
@@ -1069,34 +1085,39 @@ bool InstallFactoryHooks() {
         synergylog::Write(g_module, L"SynergyInternal.log", "Module snapshot failed error=%lu", GetLastError());
     }
 
-    if (create9) {
-        IDirect3D9* d3d = create9(D3D_SDK_VERSION);
+    if (g_exportCreate9) {
+        IDirect3D9* d3d = g_exportCreate9(D3D_SDK_VERSION);
         if (d3d) {
-            factoryHooked = PatchFactory(d3d, false) || factoryHooked;
+            factoryHooked = PatchFactory(d3d, false, "d3d9.dll export probe") || factoryHooked;
             d3d->Release();
         } else {
-            synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 factory probe returned null");
+            synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 export probe returned null");
         }
     }
 
-    if (create9Ex) {
+    if (g_exportCreate9Ex) {
         IDirect3D9Ex* d3dEx = nullptr;
-        const HRESULT result = create9Ex(D3D_SDK_VERSION, &d3dEx);
+        const HRESULT result = g_exportCreate9Ex(D3D_SDK_VERSION, &d3dEx);
         if (SUCCEEDED(result) && d3dEx) {
-            factoryHooked = PatchFactory(d3dEx, true) || factoryHooked;
+            factoryHooked = PatchFactory(d3dEx, true, "d3d9.dll Direct3DCreate9Ex export probe") || factoryHooked;
             d3dEx->Release();
         } else {
             synergylog::Write(g_module, L"SynergyInternal.log",
-                "Direct3DCreate9Ex probe failed result=0x%08lX", static_cast<unsigned long>(result));
+                "Direct3DCreate9Ex export probe failed result=0x%08lX", static_cast<unsigned long>(result));
         }
     }
 
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "factory scan summary imports_patched=%llu Direct3DCreate9_IAT=%lu Direct3DCreate9Ex_IAT=%lu export9=%u export9Ex=%u",
+        "factory scan summary imports_patched=%llu Direct3DCreate9_IAT=%lu Direct3DCreate9Ex_IAT=%lu export9=%u export9Ex=%u wrapper_factories=patched_on_callback=1",
         static_cast<unsigned long long>(g_importPatches.size()),
         static_cast<unsigned long>(g_create9IatHooks.load(std::memory_order_acquire)),
         static_cast<unsigned long>(g_create9ExIatHooks.load(std::memory_order_acquire)),
-        create9 ? 1u : 0u, create9Ex ? 1u : 0u);
+        g_exportCreate9 ? 1u : 0u, g_exportCreate9Ex ? 1u : 0u);
+    if (g_exportCreate9Ex && g_create9ExIatHooks.load(std::memory_order_acquire) == 0) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Direct3DCreate9Ex export resolved at %p but no matching IAT import slot was present; direct export factory vtable probe was performed and wrapper vtables will be patched when callbacks arrive",
+            reinterpret_cast<void*>(g_exportCreate9Ex));
+    }
 
     if (!factoryHooked) {
         g_lastError.store(2, std::memory_order_release);
