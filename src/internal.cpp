@@ -200,7 +200,7 @@ void CloseDiagnosticsMapping() {
     }
 }
 
-bool IsDiagnosticsWriteAllowed(const void* address, SIZE_T size, std::uint32_t slotIndex, const char* operation) {
+bool IsDiagnosticsWriteAllowed(const volatile void* address, SIZE_T size, std::uint32_t slotIndex, const char* operation) {
     const auto base = g_diagnosticsBlock;
     const SIZE_T mappedSize = g_diagnosticsMappedSize;
     if (IsMappedRangeValid(base, mappedSize, address, size)) return true;
@@ -208,10 +208,11 @@ bool IsDiagnosticsWriteAllowed(const void* address, SIZE_T size, std::uint32_t s
     const auto targetAddress = reinterpret_cast<std::uintptr_t>(address);
     const auto rva = address && targetAddress >= baseAddress ? targetAddress - baseAddress :
         std::numeric_limits<std::uintptr_t>::max();
+    void* logAddress = const_cast<void*>(address);
     synergylog::Write(g_module, L"SynergyInternal.log",
         "diagnostics write out of bounds operation=%s base=%p mapped_size=%llu slot_index=%lu ptr=%p size=%llu RVA=0x%llX",
         operation ? operation : "unknown", base, static_cast<unsigned long long>(mappedSize),
-        static_cast<unsigned long>(slotIndex), address, static_cast<unsigned long long>(size),
+        static_cast<unsigned long>(slotIndex), logAddress, static_cast<unsigned long long>(size),
         static_cast<unsigned long long>(rva));
     return false;
 }
