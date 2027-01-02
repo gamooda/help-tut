@@ -32,7 +32,7 @@ struct InternalDiagnostics {
 };
 
 constexpr std::uint32_t kDiagnosticsMagic = 0x33444F53;
-constexpr std::uint32_t kDiagnosticsVersion = 2;
+constexpr std::uint32_t kDiagnosticsVersion = 3;
 constexpr std::uint32_t kDiagnosticsSlotCount = 3;
 
 struct alignas(8) InternalDiagnosticsHeader {
@@ -53,11 +53,23 @@ struct InternalDiagnosticsMapping {
 constexpr std::size_t kDiagnosticsRequiredSize =
     sizeof(InternalDiagnosticsHeader) + kDiagnosticsSlotCount * sizeof(InternalDiagnostics);
 
+inline bool IsMappedRangeValid(const void* base, std::size_t mappedSize, const volatile void* address, std::size_t length) {
+    if (!base || !address || mappedSize == 0 || length == 0) return false;
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+    const auto targetAddress = reinterpret_cast<std::uintptr_t>(address);
+    const auto maximum = std::numeric_limits<std::uintptr_t>::max();
+    if (mappedSize > maximum - baseAddress || length > maximum - targetAddress) return false;
+    const auto mappedEnd = baseAddress + mappedSize;
+    const auto targetEnd = targetAddress + length;
+    return targetAddress >= baseAddress && targetEnd <= mappedEnd;
+}
+
 static_assert(offsetof(InternalDiagnosticsMapping, slots) == sizeof(InternalDiagnosticsHeader));
 static_assert(sizeof(InternalDiagnosticsMapping) == kDiagnosticsRequiredSize);
 
 inline bool IsInternalDiagnosticsLayoutValid(const void* base, std::size_t mappedSize) {
-    if (!base || mappedSize < kDiagnosticsRequiredSize) return false;
+    if (mappedSize < kDiagnosticsRequiredSize ||
+        !IsMappedRangeValid(base, mappedSize, base, sizeof(InternalDiagnosticsHeader))) return false;
     const auto address = reinterpret_cast<std::uintptr_t>(base);
     if (mappedSize > std::numeric_limits<std::uintptr_t>::max() - address) return false;
     const auto* header = static_cast<const InternalDiagnosticsHeader*>(base);
@@ -77,15 +89,16 @@ inline InternalDiagnostics* GetInternalDiagnosticsSlot(void* base, std::size_t m
         static_cast<std::size_t>(index) * header->slotStride;
     if (offset > mappedSize || sizeof(InternalDiagnostics) > mappedSize - offset) return nullptr;
     const auto begin = reinterpret_cast<std::uintptr_t>(base);
-    const auto end = begin + mappedSize;
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - begin) return nullptr;
     const auto slotAddress = begin + offset;
-    if (slotAddress < begin || slotAddress > end - sizeof(InternalDiagnostics)) return nullptr;
-    return reinterpret_cast<InternalDiagnostics*>(slotAddress);
+    auto* slot = reinterpret_cast<InternalDiagnostics*>(slotAddress);
+    if (!IsMappedRangeValid(base, mappedSize, slot, sizeof(InternalDiagnostics))) return nullptr;
+    return slot;
 }
 
 inline void BuildInternalDiagnosticsMappingName(DWORD processId, wchar_t* output, size_t capacity) {
     if (!output || capacity == 0) return;
-    swprintf_s(output, capacity, L"Local\\SynergyOverlay034.Diagnostics.%lu", processId);
+    swprintf_s(output, capacity, L"Local\\SynergyOverlay035.Diagnostics.%lu", processId);
 }
 
 struct InternalSharedSettings {
@@ -96,4 +109,4 @@ struct InternalSharedSettings {
     volatile LONG hotkey = VK_F8;
 };
 
-constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay034.Settings";
+constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay035.Settings";

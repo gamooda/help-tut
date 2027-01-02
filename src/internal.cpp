@@ -69,6 +69,12 @@ std::atomic_ulong g_activeFactoryHooks{0};
 std::atomic_ulong g_presentCalls{0};
 std::atomic_ulong g_endSceneCalls{0};
 std::atomic_ulong g_deviceCreated{0};
+std::atomic_ulong g_createDeviceCalls{0};
+std::atomic_ulong g_createDeviceExCalls{0};
+std::atomic<std::uintptr_t> g_lastFactoryObject{0};
+std::atomic<std::uintptr_t> g_lastFactoryVtable{0};
+std::atomic<std::uintptr_t> g_lastExFactoryObject{0};
+std::atomic<std::uintptr_t> g_lastExFactoryVtable{0};
 std::atomic_ulong g_d3d9ExDetected{0};
 std::atomic_ulong g_create9IatHooks{0};
 std::atomic_ulong g_create9ExIatHooks{0};
@@ -88,10 +94,13 @@ std::atomic_ulong g_matrixAddress{0};
 std::atomic_ulong g_matrixRva{0};
 std::atomic_bool g_matrixValid{false};
 std::atomic_bool g_scanComplete{false};
+std::atomic_bool g_modulesInitialized{false};
 std::atomic<std::shared_ptr<const InternalFrame>> g_frame;
 std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> g_cachedEntities;
 std::thread g_worker;
 std::wstring g_configPath;
+SIZE_T g_sharedSettingsMappedSize = 0;
+std::array<InternalDiagnostics*, kDiagnosticsSlotCount> g_diagnosticsSlots{};
 ProcessState g_process;
 InternalSharedSettings* g_sharedSettings = nullptr;
 HANDLE g_sharedSettingsMapping = nullptr;
@@ -152,17 +161,26 @@ bool AttachDiagnosticsMapping() {
         return false;
     }
 
-    g_diagnosticsMapping = mapping;
-    g_diagnosticsBlock = header;
-    g_diagnosticsMappedSize = requiredSize;
     InternalDiagnostics* slot0 = GetInternalDiagnosticsSlot(header, requiredSize, 0);
     InternalDiagnostics* slot1 = GetInternalDiagnosticsSlot(header, requiredSize, 1);
     InternalDiagnostics* slot2 = GetInternalDiagnosticsSlot(header, requiredSize, 2);
+    if (!slot0 || !slot1 || !slot2) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics mapping rejected: one or more cached slots are out of bounds base=%p mapped_size=%llu slot0=%p slot1=%p slot2=%p",
+            header, static_cast<unsigned long long>(requiredSize), slot0, slot1, slot2);
+        UnmapViewOfFile(header);
+        CloseHandle(mapping);
+        return false;
+    }
+    g_diagnosticsMapping = mapping;
+    g_diagnosticsBlock = header;
+    g_diagnosticsMappedSize = requiredSize;
+    g_diagnosticsSlots = {slot0, slot1, slot2};
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "Diagnostics mapping attached name=%ls base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slots=%p,%p,%p owner=DLL pid=%lu",
+        "Diagnostics mapping attached name=%ls base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slot0=%p slot1=%p slot2=%p owner=DLL pid=%lu",
         name, header, static_cast<unsigned long long>(g_diagnosticsMappedSize),
         header->slotCount, header->slotStride, slot0, slot1, slot2, GetCurrentProcessId());
-    return slot0 && slot1 && slot2;
+    return true;
 }
 
 void CloseDiagnosticsMapping() {
@@ -175,9 +193,125 @@ void CloseDiagnosticsMapping() {
         g_diagnosticsBlock = nullptr;
         g_diagnosticsMappedSize = 0;
     }
+    g_diagnosticsSlots.fill(nullptr);
     if (g_diagnosticsMapping) {
         CloseHandle(g_diagnosticsMapping);
         g_diagnosticsMapping = nullptr;
+    }
+}
+
+bool IsDiagnosticsWriteAllowed(const void* address, SIZE_T size, std::uint32_t slotIndex, const char* operation) {
+    const auto base = g_diagnosticsBlock;
+    const SIZE_T mappedSize = g_diagnosticsMappedSize;
+    if (IsMappedRangeValid(base, mappedSize, address, size)) return true;
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+    const auto targetAddress = reinterpret_cast<std::uintptr_t>(address);
+    const auto rva = address && targetAddress >= baseAddress ? targetAddress - baseAddress :
+        std::numeric_limits<std::uintptr_t>::max();
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "diagnostics write out of bounds operation=%s base=%p mapped_size=%llu slot_index=%lu ptr=%p size=%llu RVA=0x%llX",
+        operation ? operation : "unknown", base, static_cast<unsigned long long>(mappedSize),
+        static_cast<unsigned long>(slotIndex), address, static_cast<unsigned long long>(size),
+        static_cast<unsigned long long>(rva));
+    return false;
+}
+
+bool WriteDiagnosticsLong(volatile LONG* address, LONG value, std::uint32_t slotIndex, const char* operation) {
+    if (!IsDiagnosticsWriteAllowed(address, sizeof(LONG), slotIndex, operation)) return false;
+    InterlockedExchange(address, value);
+    return true;
+}
+
+bool IsSharedSettingsFieldValid(volatile LONG* address, const char* fieldName) {
+    if (!IsMappedRangeValid(g_sharedSettings, g_sharedSettingsMappedSize, address, sizeof(LONG)) ||
+        (reinterpret_cast<std::uintptr_t>(address) % alignof(LONG)) != 0) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "shared settings field out of bounds field=%s base=%p mapped_size=%llu ptr=%p size=%llu",
+            fieldName ? fieldName : "unknown", g_sharedSettings,
+            static_cast<unsigned long long>(g_sharedSettingsMappedSize), address,
+            static_cast<unsigned long long>(sizeof(LONG)));
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(const_cast<const LONG*>(address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "shared settings field not committed field=%s base=%p mapped_size=%llu ptr=%p protect=0x%08lX",
+            fieldName ? fieldName : "unknown", g_sharedSettings,
+            static_cast<unsigned long long>(g_sharedSettingsMappedSize), address, info.Protect);
+        return false;
+    }
+    const DWORD protection = info.Protect & 0xFF;
+    const bool writable = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    if (!writable) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "shared settings field is not writable field=%s base=%p mapped_size=%llu ptr=%p protect=0x%08lX",
+            fieldName ? fieldName : "unknown", g_sharedSettings,
+            static_cast<unsigned long long>(g_sharedSettingsMappedSize), address, info.Protect);
+        return false;
+    }
+    return true;
+}
+
+LONG ReadSharedSetting(volatile LONG* address, LONG fallback, const char* fieldName) {
+    if (!IsSharedSettingsFieldValid(address, fieldName)) return fallback;
+    return InterlockedCompareExchange(address, 0, 0);
+}
+
+bool AttachSharedSettingsMapping() {
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kInternalSettingsMappingName);
+    if (!mapping) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Shared settings OpenFileMapping failed name=%ls error=%lu",
+            kInternalSettingsMappingName, GetLastError());
+        return false;
+    }
+    auto* settings = static_cast<InternalSharedSettings*>(
+        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(InternalSharedSettings)));
+    if (!settings) {
+        const DWORD error = GetLastError();
+        CloseHandle(mapping);
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Shared settings MapViewOfFile failed name=%ls access=READ|WRITE required_size=%llu error=%lu",
+            kInternalSettingsMappingName, static_cast<unsigned long long>(sizeof(InternalSharedSettings)), error);
+        return false;
+    }
+    g_sharedSettingsMapping = mapping;
+    g_sharedSettings = settings;
+    g_sharedSettingsMappedSize = sizeof(InternalSharedSettings);
+    const bool valid =
+        IsSharedSettingsFieldValid(&settings->maxDistance, "maxDistance") &&
+        IsSharedSettingsFieldValid(&settings->showFriendly, "showFriendly") &&
+        IsSharedSettingsFieldValid(&settings->boxStyle, "boxStyle") &&
+        IsSharedSettingsFieldValid(&settings->internalVisible, "internalVisible") &&
+        IsSharedSettingsFieldValid(&settings->hotkey, "hotkey");
+    if (!valid) {
+        UnmapViewOfFile(g_sharedSettings);
+        g_sharedSettings = nullptr;
+        g_sharedSettingsMappedSize = 0;
+        CloseHandle(g_sharedSettingsMapping);
+        g_sharedSettingsMapping = nullptr;
+        return false;
+    }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "Shared settings attached name=%ls base=%p mapped_size=%llu access=READ|WRITE fields=%p,%p,%p,%p,%p",
+        kInternalSettingsMappingName, g_sharedSettings,
+        static_cast<unsigned long long>(g_sharedSettingsMappedSize),
+        &settings->maxDistance, &settings->showFriendly, &settings->boxStyle,
+        &settings->internalVisible, &settings->hotkey);
+    return true;
+}
+
+void CloseSharedSettingsMapping() {
+    if (g_sharedSettings) {
+        UnmapViewOfFile(g_sharedSettings);
+        g_sharedSettings = nullptr;
+    }
+    g_sharedSettingsMappedSize = 0;
+    if (g_sharedSettingsMapping) {
+        CloseHandle(g_sharedSettingsMapping);
+        g_sharedSettingsMapping = nullptr;
     }
 }
 
@@ -210,69 +344,66 @@ InternalDiagnostics BuildDiagnosticsSnapshot() {
 
 
 void PublishDiagnosticsSnapshot() {
+    if (!g_modulesInitialized.load(std::memory_order_acquire) || !g_sharedSettings ||
+        !g_diagnosticsBlock) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Diagnostics publish skipped: initialization incomplete modules_ready=%u settings=%p diagnostics=%p",
+            g_modulesInitialized.load(std::memory_order_acquire) ? 1u : 0u,
+            g_sharedSettings, g_diagnosticsBlock);
+        return;
+    }
     InternalDiagnosticsHeader* header = g_diagnosticsBlock;
     const SIZE_T mappedSize = g_diagnosticsMappedSize;
-    if (!header) {
-        synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics write skipped: header is null mapped_size=%llu",
-            static_cast<unsigned long long>(mappedSize));
-        return;
-    }
     if (!IsInternalDiagnosticsLayoutValid(header, mappedSize)) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics write skipped: invalid layout base=%p mapped_size=%llu magic=0x%08lX version=%lu total_size=%lu slot_count=%lu slot_stride=%lu",
-            header, static_cast<unsigned long long>(mappedSize), header->magic, header->version,
-            header->totalSize, header->slotCount, header->slotStride);
-        CloseDiagnosticsMapping();
+            "Diagnostics write skipped: invalid layout base=%p mapped_size=%llu",
+            header, static_cast<unsigned long long>(mappedSize));
         return;
     }
-
+    if (!IsDiagnosticsWriteAllowed(&header->sequence, sizeof(header->sequence), 0, "sequence_read") ||
+        !IsDiagnosticsWriteAllowed(&header->activeSlot, sizeof(header->activeSlot), 0, "active_slot_read")) return;
     const LONG sequence = InterlockedCompareExchange(&header->sequence, 0, 0);
-    if ((sequence & 1) != 0) {
-        synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics write skipped: seqlock busy base=%p sequence=%ld",
-            header, sequence);
-        return;
-    }
-
+    if ((sequence & 1) != 0) return;
     const LONG active = InterlockedCompareExchange(&header->activeSlot, 0, 0);
-    if (active < 0 || active >= static_cast<LONG>(header->slotCount)) {
+    if (active < 0 || active >= static_cast<LONG>(kDiagnosticsSlotCount)) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics write skipped: active slot invalid base=%p active=%ld slot_count=%lu",
-            header, active, header->slotCount);
+            "Diagnostics active slot invalid base=%p mapped_size=%llu active=%ld slot_count=%lu",
+            header, static_cast<unsigned long long>(mappedSize), active, header->slotCount);
         return;
     }
-
-    InterlockedExchange(&header->sequence, sequence + 1);
-    const std::uint32_t next = (static_cast<std::uint32_t>(active) + 1u) % header->slotCount;
-    InternalDiagnostics* slot = GetInternalDiagnosticsSlot(header, mappedSize, next);
+    const std::uint32_t next = (static_cast<std::uint32_t>(active) + 1u) % kDiagnosticsSlotCount;
+    if (next >= g_diagnosticsSlots.size()) return;
+    InternalDiagnostics* slot = g_diagnosticsSlots[next];
+    const InternalDiagnostics snapshot = BuildDiagnosticsSnapshot();
+    if (!IsDiagnosticsWriteAllowed(&header->sequence, sizeof(header->sequence), next, "sequence_begin") ||
+        !IsDiagnosticsWriteAllowed(slot, sizeof(snapshot), next, "snapshot") ||
+        !IsDiagnosticsWriteAllowed(&header->activeSlot, sizeof(header->activeSlot), next, "active_slot") ||
+        !IsDiagnosticsWriteAllowed(&header->sequence, sizeof(header->sequence), next, "sequence_end")) return;
     const auto baseAddress = reinterpret_cast<std::uintptr_t>(header);
     const auto slotAddress = reinterpret_cast<std::uintptr_t>(slot);
-    const auto mappedEnd = baseAddress + mappedSize;
-    const bool slotInside = slot && slotAddress >= baseAddress &&
-        slotAddress <= mappedEnd - sizeof(InternalDiagnostics);
-    if (!slotInside) {
-        InterlockedExchange(&header->sequence, sequence + 2);
-        synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics write blocked: slot outside mapping base=%p mapped_size=%llu slot_index=%u slot=%p slot_count=%lu slot_stride=%lu",
-            header, static_cast<unsigned long long>(mappedSize), next, slot,
-            header->slotCount, header->slotStride);
-        return;
-    }
-
-    const InternalDiagnostics snapshot = BuildDiagnosticsSnapshot();
+    const auto slotRva = slotAddress >= baseAddress ? slotAddress - baseAddress :
+        std::numeric_limits<std::uintptr_t>::max();
     const unsigned long mask = 1ul << next;
     const unsigned long logged = g_diagnosticsLoggedSlots.fetch_or(mask, std::memory_order_acq_rel);
     if ((logged & mask) == 0) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Diagnostics slot write base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slot_index=%u address=%p",
+            "Diagnostics slot write base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slot_index=%u ptr=%p RVA=0x%llX size=%llu",
             header, static_cast<unsigned long long>(mappedSize), header->slotCount,
-            header->slotStride, next, slot);
+            header->slotStride, next, slot, static_cast<unsigned long long>(slotRva),
+            static_cast<unsigned long long>(sizeof(snapshot)));
+    }
+    if (!WriteDiagnosticsLong(&header->sequence, sequence + 1, next, "sequence_begin")) return;
+    if (!IsDiagnosticsWriteAllowed(slot, sizeof(snapshot), next, "snapshot")) {
+        WriteDiagnosticsLong(&header->sequence, sequence + 2, next, "sequence_recover");
+        return;
     }
     std::memcpy(slot, &snapshot, sizeof(snapshot));
     MemoryBarrier();
-    InterlockedExchange(&header->activeSlot, static_cast<LONG>(next));
-    InterlockedExchange(&header->sequence, sequence + 2);
+    if (!WriteDiagnosticsLong(&header->activeSlot, static_cast<LONG>(next), next, "active_slot")) {
+        WriteDiagnosticsLong(&header->sequence, sequence + 2, next, "sequence_recover");
+        return;
+    }
+    WriteDiagnosticsLong(&header->sequence, sequence + 2, next, "sequence_end");
 }
 
 const char* ExceptionName(DWORD code) {
@@ -765,8 +896,26 @@ bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
 }
 
 bool PatchFactory(IDirect3D9* d3d, bool isEx, const char* source) {
-    if (!d3d) return false;
+    if (!IsReadableAddress(d3d, sizeof(void*))) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "factory rejected invalid object source=%s object=%p",
+            source ? source : "unknown", d3d);
+        return false;
+    }
     void** table = *reinterpret_cast<void***>(d3d);
+    if (!table || !IsReadableAddress(table, (isEx ? 21u : 17u) * sizeof(void*))) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "factory rejected invalid vtable source=%s object=%p vtable=%p ex=%u",
+            source ? source : "unknown", d3d, table, isEx ? 1u : 0u);
+        return false;
+    }
+    if (isEx) {
+        g_lastExFactoryObject.store(reinterpret_cast<std::uintptr_t>(d3d), std::memory_order_release);
+        g_lastExFactoryVtable.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
+    } else {
+        g_lastFactoryObject.store(reinterpret_cast<std::uintptr_t>(d3d), std::memory_order_release);
+        g_lastFactoryVtable.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
+    }
     wchar_t modulePath[1024]{};
     DescribeAddressModule(table, modulePath, _countof(modulePath));
     const bool createDevice = PatchVtable(d3d, 16, reinterpret_cast<void*>(&HookCreateDevice),
@@ -783,6 +932,27 @@ bool PatchFactory(IDirect3D9* d3d, bool isEx, const char* source) {
     return isEx ? (createDevice && createDeviceEx) : createDevice;
 }
 
+bool PatchFactoryInterfaces(IDirect3D9* d3d, const char* source) {
+    if (!d3d) return false;
+    const bool basePatched = PatchFactory(d3d, false, source);
+    IDirect3D9Ex* d3dEx = nullptr;
+    const HRESULT queryStatus = d3d->QueryInterface(__uuidof(IDirect3D9Ex),
+        reinterpret_cast<void**>(&d3dEx));
+    if (SUCCEEDED(queryStatus) && d3dEx) {
+        void** exTable = IsReadableAddress(d3dEx, sizeof(void*)) ? *reinterpret_cast<void***>(d3dEx) : nullptr;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "factory QueryInterface IDirect3D9Ex source=%s result=0x%08lX object=%p vtable=%p",
+            source ? source : "unknown", static_cast<unsigned long>(queryStatus), d3dEx, exTable);
+        const bool exPatched = PatchFactory(d3dEx, true, "QueryInterface IDirect3D9Ex wrapper factory");
+        d3dEx->Release();
+        return basePatched || exPatched;
+    }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "factory QueryInterface IDirect3D9Ex source=%s result=0x%08lX object=%p; CreateDeviceEx not exposed by this factory",
+        source ? source : "unknown", static_cast<unsigned long>(queryStatus), d3d);
+    return basePatched;
+}
+
 IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
     g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
@@ -791,8 +961,13 @@ IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
     if (call <= 5) synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 callback #%lu", call);
     const Create9Function original = g_originalCreate9 ? g_originalCreate9 : g_exportCreate9;
     IDirect3D9* result = original ? original(sdkVersion) : nullptr;
-    if (result && !g_stop.load(std::memory_order_acquire))
-        PatchFactory(result, false, "IAT Direct3DCreate9 wrapper callback");
+    if (result && !g_stop.load(std::memory_order_acquire)) {
+        void** table = IsReadableAddress(result, sizeof(void*)) ? *reinterpret_cast<void***>(result) : nullptr;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Direct3DCreate9 callback result=%p wrapper_vtable=%p original=%p",
+            result, table, reinterpret_cast<void*>(original));
+        PatchFactoryInterfaces(result, "IAT Direct3DCreate9 wrapper callback");
+    }
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return result;
@@ -806,6 +981,13 @@ HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
         "Direct3DCreate9Ex callback #%lu", factoryCall);
     const Create9ExFunction original = g_originalCreate9Ex ? g_originalCreate9Ex : g_exportCreate9Ex;
     const HRESULT status = original ? original(sdkVersion, result) : D3DERR_NOTAVAILABLE;
+    if (factoryCall <= 10) {
+        IDirect3D9Ex* object = SUCCEEDED(status) && result ? *result : nullptr;
+        void** table = IsReadableAddress(object, sizeof(void*)) ? *reinterpret_cast<void***>(object) : nullptr;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Direct3DCreate9Ex callback #%lu status=0x%08lX factory=%p vtable=%p original=%p",
+            factoryCall, static_cast<unsigned long>(status), object, table, reinterpret_cast<void*>(original));
+    }
     if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire))
         PatchFactory(*result, true, "IAT Direct3DCreate9Ex wrapper callback");
     LeaveHook();
@@ -818,17 +1000,21 @@ HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEV
     IDirect3DDevice9** device) {
     g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
+    const unsigned long call = g_createDeviceCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto original = reinterpret_cast<CreateDeviceFunction>(
         OriginalForVtable(d3d, 16, reinterpret_cast<void*>(g_originalCreateDevice)));
+    void** factoryTable = IsReadableAddress(d3d, sizeof(void*)) ? *reinterpret_cast<void***>(d3d) : nullptr;
     const HRESULT status = original ?
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, device) : D3DERR_NOTAVAILABLE;
-    if (SUCCEEDED(status) && device && *device) {
-        const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
-        void** deviceTable = IsReadableAddress(*device, sizeof(void*)) ? *reinterpret_cast<void***>(*device) : nullptr;
-        synergylog::Write(g_module, L"SynergyInternal.log",
-            "CreateDevice callback #%lu status=0x%08lX device=%p vtable=%p",
-            count, static_cast<unsigned long>(status), *device, deviceTable);
-        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, false);
+    IDirect3DDevice9* created = SUCCEEDED(status) && device ? *device : nullptr;
+    void** deviceTable = IsReadableAddress(created, sizeof(void*)) ? *reinterpret_cast<void***>(created) : nullptr;
+    if (call <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
+        "CreateDevice callback #%lu factory=%p factory_vtable=%p slot=16 original=%p status=0x%08lX device=%p device_vtable=%p",
+        call, d3d, factoryTable, reinterpret_cast<void*>(original),
+        static_cast<unsigned long>(status), created, deviceTable);
+    if (created) {
+        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(created, false);
     }
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
@@ -841,18 +1027,22 @@ HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* d3d, UINT adapter, D3
     g_activeFactoryHooks.fetch_add(1, std::memory_order_acq_rel);
     EnterHook();
     g_d3d9ExDetected.store(1, std::memory_order_release);
+    const unsigned long call = g_createDeviceExCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto original = reinterpret_cast<CreateDeviceExFunction>(
         OriginalForVtable(d3d, 20, reinterpret_cast<void*>(g_originalCreateDeviceEx)));
+    void** factoryTable = IsReadableAddress(d3d, sizeof(void*)) ? *reinterpret_cast<void***>(d3d) : nullptr;
     const HRESULT status = original ?
         original(d3d, adapter, deviceType, focusWindow, behaviorFlags, parameters, fullscreenMode, device) :
         D3DERR_NOTAVAILABLE;
-    if (SUCCEEDED(status) && device && *device) {
-        const unsigned long count = g_deviceCreated.fetch_add(1, std::memory_order_relaxed) + 1;
-        void** deviceTable = IsReadableAddress(*device, sizeof(void*)) ? *reinterpret_cast<void***>(*device) : nullptr;
-        synergylog::Write(g_module, L"SynergyInternal.log",
-            "CreateDeviceEx callback #%lu status=0x%08lX device=%p vtable=%p",
-            count, static_cast<unsigned long>(status), *device, deviceTable);
-        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(*device, true);
+    IDirect3DDevice9Ex* created = SUCCEEDED(status) && device ? *device : nullptr;
+    void** deviceTable = IsReadableAddress(created, sizeof(void*)) ? *reinterpret_cast<void***>(created) : nullptr;
+    if (call <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
+        "CreateDeviceEx callback #%lu factory=%p factory_vtable=%p slot=20 original=%p status=0x%08lX device=%p device_vtable=%p",
+        call, d3d, factoryTable, reinterpret_cast<void*>(original),
+        static_cast<unsigned long>(status), created, deviceTable);
+    if (created) {
+        g_deviceCreated.fetch_add(1, std::memory_order_relaxed);
+        if (!g_stop.load(std::memory_order_acquire)) PatchDevice(created, true);
     }
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
@@ -875,8 +1065,9 @@ HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
     EnterHook();
     const unsigned long callIndex = g_endSceneCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "EndScene callback #%lu device=%p matrix_valid=%u entities=%lu",
-        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        "EndScene callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
         static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) &&
         !g_endSceneObserved.exchange(true, std::memory_order_acq_rel)) {
@@ -894,8 +1085,9 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* sour
     EnterHook();
     const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "Present callback #%lu device=%p matrix_valid=%u entities=%lu",
-        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        "Present callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
         static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
@@ -920,8 +1112,9 @@ HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex* device, const RECT* 
     g_d3d9ExDetected.store(1, std::memory_order_release);
     const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "PresentEx callback #%lu device=%p matrix_valid=%u entities=%lu",
-        callIndex, device, g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        "PresentEx callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
         static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
@@ -1088,7 +1281,7 @@ bool InstallFactoryHooks() {
     if (g_exportCreate9) {
         IDirect3D9* d3d = g_exportCreate9(D3D_SDK_VERSION);
         if (d3d) {
-            factoryHooked = PatchFactory(d3d, false, "d3d9.dll export probe") || factoryHooked;
+            factoryHooked = PatchFactoryInterfaces(d3d, "d3d9.dll Direct3DCreate9 export probe") || factoryHooked;
             d3d->Release();
         } else {
             synergylog::Write(g_module, L"SynergyInternal.log", "Direct3DCreate9 export probe returned null");
@@ -1108,15 +1301,22 @@ bool InstallFactoryHooks() {
     }
 
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "factory scan summary imports_patched=%llu Direct3DCreate9_IAT=%lu Direct3DCreate9Ex_IAT=%lu export9=%u export9Ex=%u wrapper_factories=patched_on_callback=1",
+        "factory scan summary imports_patched=%llu Direct3DCreate9_IAT=%lu Direct3DCreate9Ex_IAT=%lu export9=%u export9Ex=%u last_factory=%p last_factory_vtable=%p last_ex_factory=%p last_ex_vtable=%p CreateDevice_calls=%lu CreateDeviceEx_calls=%lu",
         static_cast<unsigned long long>(g_importPatches.size()),
         static_cast<unsigned long>(g_create9IatHooks.load(std::memory_order_acquire)),
         static_cast<unsigned long>(g_create9ExIatHooks.load(std::memory_order_acquire)),
-        g_exportCreate9 ? 1u : 0u, g_exportCreate9Ex ? 1u : 0u);
+        g_exportCreate9 ? 1u : 0u, g_exportCreate9Ex ? 1u : 0u,
+        reinterpret_cast<void*>(g_lastFactoryObject.load(std::memory_order_acquire)),
+        reinterpret_cast<void*>(g_lastFactoryVtable.load(std::memory_order_acquire)),
+        reinterpret_cast<void*>(g_lastExFactoryObject.load(std::memory_order_acquire)),
+        reinterpret_cast<void*>(g_lastExFactoryVtable.load(std::memory_order_acquire)),
+        static_cast<unsigned long>(g_createDeviceCalls.load(std::memory_order_acquire)),
+        static_cast<unsigned long>(g_createDeviceExCalls.load(std::memory_order_acquire)));
     if (g_exportCreate9Ex && g_create9ExIatHooks.load(std::memory_order_acquire) == 0) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "Direct3DCreate9Ex export resolved at %p but no matching IAT import slot was present; direct export factory vtable probe was performed and wrapper vtables will be patched when callbacks arrive",
-            reinterpret_cast<void*>(g_exportCreate9Ex));
+            "Direct3DCreate9Ex IAT is absent; direct export probe object=%p vtable=%p, Direct3DCreate9 wrapper callbacks query IDirect3D9Ex and patch the returned wrapper CreateDeviceEx slot",
+            reinterpret_cast<void*>(g_lastExFactoryObject.load(std::memory_order_acquire)),
+            reinterpret_cast<void*>(g_lastExFactoryVtable.load(std::memory_order_acquire)));
     }
 
     if (!factoryHooked) {
@@ -1197,13 +1397,19 @@ bool RemoveHooks() {
 
 
 void InternalWorker() {
-    if (!g_diagnosticsBlock || !IsInternalDiagnosticsLayoutValid(g_diagnosticsBlock, g_diagnosticsMappedSize)) {
+    if (!g_modulesInitialized.load(std::memory_order_acquire) || !g_sharedSettings ||
+        !g_diagnosticsBlock || !IsInternalDiagnosticsLayoutValid(g_diagnosticsBlock, g_diagnosticsMappedSize)) {
         synergylog::Write(g_module, L"SynergyInternal.log",
-            "InternalWorker not started: diagnostics mapping is unavailable or invalid base=%p mapped_size=%llu",
+            "InternalWorker not started: initialization incomplete modules_ready=%u settings=%p settings_size=%llu diagnostics=%p diagnostics_size=%llu",
+            g_modulesInitialized.load(std::memory_order_acquire) ? 1u : 0u,
+            g_sharedSettings, static_cast<unsigned long long>(g_sharedSettingsMappedSize),
             g_diagnosticsBlock, static_cast<unsigned long long>(g_diagnosticsMappedSize));
         return;
     }
-    synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker started with validated diagnostics mapping");
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "InternalWorker started modules_initialized=1 settings=%p settings_size=%llu diagnostics=%p diagnostics_size=%llu",
+        g_sharedSettings, static_cast<unsigned long long>(g_sharedSettingsMappedSize),
+        g_diagnosticsBlock, static_cast<unsigned long long>(g_diagnosticsMappedSize));
     Config config;
     g_configPath = (std::filesystem::path(ModuleDirectory()) / L"config.json").wstring();
     const bool configLoaded = LoadConfig(g_configPath, config);
@@ -1223,20 +1429,12 @@ void InternalWorker() {
         static_cast<unsigned long>(config.viewCountOffset),
         static_cast<unsigned long>(config.viewArrayPointerOffset),
         static_cast<unsigned long>(config.viewSingleMatrixOffset));
-    LogTargetModules();
-
     g_engineViewRootRva.store(static_cast<std::uint32_t>(config.engineViewRootRva), std::memory_order_release);
     g_viewRootCheckOffset.store(static_cast<std::uint32_t>(config.viewRootVtableCheckOffset), std::memory_order_release);
     g_viewRootExpectedMethodRva.store(static_cast<std::uint32_t>(config.viewRootExpectedMethodRva), std::memory_order_release);
     g_viewCountOffset.store(static_cast<std::uint32_t>(config.viewCountOffset), std::memory_order_release);
     g_viewArrayPointerOffset.store(static_cast<std::uint32_t>(config.viewArrayPointerOffset), std::memory_order_release);
     g_viewSingleMatrixOffset.store(static_cast<std::uint32_t>(config.viewSingleMatrixOffset), std::memory_order_release);
-
-    g_sharedSettingsMapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kInternalSettingsMappingName);
-    if (g_sharedSettingsMapping) {
-        g_sharedSettings = static_cast<InternalSharedSettings*>(
-            MapViewOfFile(g_sharedSettingsMapping, FILE_MAP_READ, 0, 0, sizeof(InternalSharedSettings)));
-    }
 
     auto nextAttach = std::chrono::steady_clock::time_point{};
     auto nextScan = std::chrono::steady_clock::time_point{};
@@ -1247,12 +1445,14 @@ void InternalWorker() {
     while (!g_stop.load(std::memory_order_acquire)) {
         const auto now = std::chrono::steady_clock::now();
 
-        if (g_sharedSettings) {
-            config.maxDistance = static_cast<float>(InterlockedCompareExchange(&g_sharedSettings->maxDistance, 0, 0));
-            config.showFriendlyNpc = InterlockedCompareExchange(&g_sharedSettings->showFriendly, 0, 0) != 0;
-            config.boxStyle = InterlockedCompareExchange(&g_sharedSettings->boxStyle, 0, 0);
-            config.internalVisible = InterlockedCompareExchange(&g_sharedSettings->internalVisible, 0, 0) != 0;
-        }
+        config.maxDistance = static_cast<float>(ReadSharedSetting(
+            &g_sharedSettings->maxDistance, static_cast<LONG>(config.maxDistance), "maxDistance"));
+        config.showFriendlyNpc = ReadSharedSetting(
+            &g_sharedSettings->showFriendly, config.showFriendlyNpc ? 1 : 0, "showFriendly") != 0;
+        config.boxStyle = ReadSharedSetting(
+            &g_sharedSettings->boxStyle, static_cast<LONG>(config.boxStyle), "boxStyle");
+        config.internalVisible = ReadSharedSetting(
+            &g_sharedSettings->internalVisible, config.internalVisible ? 1 : 0, "internalVisible") != 0;
         g_visible.store(config.internalVisible, std::memory_order_release);
 
         if (!g_process.handle) {
@@ -1380,14 +1580,6 @@ void InternalWorker() {
 
     CloseProcess(g_process);
     synergylog::Write(g_module, L"SynergyInternal.log", "InternalWorker stopped");
-    if (g_sharedSettings) {
-        UnmapViewOfFile(g_sharedSettings);
-        g_sharedSettings = nullptr;
-    }
-    if (g_sharedSettingsMapping) {
-        CloseHandle(g_sharedSettingsMapping);
-        g_sharedSettingsMapping = nullptr;
-    }
 }
 
 DWORD WINAPI InitializeThread(LPVOID) {
@@ -1402,7 +1594,18 @@ DWORD WINAPI InitializeThread(LPVOID) {
             FreeLibraryAndExitThread(g_module, 0);
             return 0;
         }
+        if (!AttachSharedSettingsMapping()) {
+            g_lastError.store(97, std::memory_order_release);
+            g_ready.store(false, std::memory_order_release);
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "Initialization aborted: writable shared settings mapping unavailable; no hooks or workers will start");
+            CloseDiagnosticsMapping();
+            RemoveExceptionFilter();
+            FreeLibraryAndExitThread(g_module, 0);
+            return 0;
+        }
         LogTargetModules();
+        g_modulesInitialized.store(true, std::memory_order_release);
         const bool hooksInstalled = InstallFactoryHooks();
         if (!hooksInstalled) {
             g_ready.store(false, std::memory_order_release);
@@ -1411,6 +1614,7 @@ DWORD WINAPI InitializeThread(LPVOID) {
             synergylog::Write(g_module, L"SynergyInternal.log", "Initialization cleanup removed_hooks=%u",
                 removed ? 1u : 0u);
             if (removed) {
+                CloseSharedSettingsMapping();
                 CloseDiagnosticsMapping();
                 RemoveExceptionFilter();
                 FreeLibraryAndExitThread(g_module, 0);
@@ -1427,6 +1631,7 @@ DWORD WINAPI InitializeThread(LPVOID) {
         synergylog::Write(g_module, L"SynergyInternal.log", "Initialization thread caught C++ exception");
         const bool removed = RemoveHooks();
         if (removed) {
+            CloseSharedSettingsMapping();
             CloseDiagnosticsMapping();
             RemoveExceptionFilter();
             FreeLibraryAndExitThread(g_module, 0);
@@ -1439,6 +1644,7 @@ bool StopInternal() {
     synergylog::Write(g_module, L"SynergyInternal.log", "Unload requested");
     g_stop.store(true, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
+    CloseSharedSettingsMapping();
     const bool hooksRemoved = RemoveHooks();
     g_frame.store(std::shared_ptr<const InternalFrame>{}, std::memory_order_release);
     g_ready.store(false, std::memory_order_release);

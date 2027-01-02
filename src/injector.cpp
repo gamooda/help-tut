@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <array>
 #include "internal_api.hpp"
 #include "logging.hpp"
 
@@ -15,6 +16,7 @@ std::mutex g_diagnosticsMutex;
 HANDLE g_diagnosticsMapping = nullptr;
 InternalDiagnosticsHeader* g_diagnosticsView = nullptr;
 SIZE_T g_diagnosticsMappedSize = 0;
+std::array<InternalDiagnostics*, kDiagnosticsSlotCount> g_diagnosticsSlots{};
 DWORD g_diagnosticsProcessId = 0;
 std::wstring g_diagnosticsName;
 std::mutex g_remotePathMutex;
@@ -85,6 +87,7 @@ void CloseDiagnosticsMappingLocked() {
         UnmapViewOfFile(g_diagnosticsView);
         g_diagnosticsView = nullptr;
         g_diagnosticsMappedSize = 0;
+        g_diagnosticsSlots.fill(nullptr);
     }
     if (g_diagnosticsMapping) {
         CloseHandle(g_diagnosticsMapping);
@@ -126,8 +129,32 @@ bool EnsureDiagnosticsMapping(DWORD processId) {
     }
 
     const bool existed = createError == ERROR_ALREADY_EXISTS;
+    if (!IsMappedRangeValid(view, requiredSize, view, requiredSize)) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "diagnostics write out of bounds operation=initialize_mapping base=%p mapped_size=%llu slot_index=0 ptr=%p size=%llu RVA=0x0",
+            view, static_cast<unsigned long long>(requiredSize), view,
+            static_cast<unsigned long long>(requiredSize));
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        return false;
+    }
     if (!existed) {
         std::memset(view, 0, requiredSize);
+        if (!IsMappedRangeValid(view, requiredSize, &view->magic, sizeof(view->magic)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->version, sizeof(view->version)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->totalSize, sizeof(view->totalSize)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->slotCount, sizeof(view->slotCount)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->slotStride, sizeof(view->slotStride)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->sequence, sizeof(view->sequence)) ||
+            !IsMappedRangeValid(view, requiredSize, &view->activeSlot, sizeof(view->activeSlot))) {
+            synergylog::Write(nullptr, L"SynergyOverlay.log",
+                "diagnostics write out of bounds operation=initialize_header base=%p mapped_size=%llu slot_index=0 ptr=%p size=%llu RVA=0x0",
+                view, static_cast<unsigned long long>(requiredSize), &view->magic,
+                static_cast<unsigned long long>(sizeof(*view)));
+            UnmapViewOfFile(view);
+            CloseHandle(mapping);
+            return false;
+        }
         view->magic = kDiagnosticsMagic;
         view->version = kDiagnosticsVersion;
         view->totalSize = static_cast<std::uint32_t>(requiredSize);
@@ -147,19 +174,31 @@ bool EnsureDiagnosticsMapping(DWORD processId) {
         return false;
     }
 
-    g_diagnosticsMapping = mapping;
-    g_diagnosticsView = view;
-    g_diagnosticsMappedSize = requiredSize;
-    g_diagnosticsProcessId = processId;
-    g_diagnosticsName = name;
     InternalDiagnostics* slot0 = GetInternalDiagnosticsSlot(view, requiredSize, 0);
     InternalDiagnostics* slot1 = GetInternalDiagnosticsSlot(view, requiredSize, 1);
     InternalDiagnostics* slot2 = GetInternalDiagnosticsSlot(view, requiredSize, 2);
+    if (!slot0 || !slot1 || !slot2 ||
+        !IsMappedRangeValid(view, requiredSize, slot0, sizeof(InternalDiagnostics)) ||
+        !IsMappedRangeValid(view, requiredSize, slot1, sizeof(InternalDiagnostics)) ||
+        !IsMappedRangeValid(view, requiredSize, slot2, sizeof(InternalDiagnostics))) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "diagnostics write out of bounds operation=cache_slots base=%p mapped_size=%llu slot_index=invalid slot0=%p slot1=%p slot2=%p",
+            view, static_cast<unsigned long long>(requiredSize), slot0, slot1, slot2);
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        return false;
+    }
+    g_diagnosticsMapping = mapping;
+    g_diagnosticsView = view;
+    g_diagnosticsMappedSize = requiredSize;
+    g_diagnosticsSlots = {slot0, slot1, slot2};
+    g_diagnosticsProcessId = processId;
+    g_diagnosticsName = name;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
-        "Diagnostics mapping ready name=%ls base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slots=%p,%p,%p owner=injector pid=%lu existing=%u",
+        "Diagnostics mapping ready name=%ls base=%p mapped_size=%llu slot_count=%lu slot_stride=%lu slot0=%p slot1=%p slot2=%p owner=injector pid=%lu existing=%u",
         g_diagnosticsName.c_str(), g_diagnosticsView, static_cast<unsigned long long>(g_diagnosticsMappedSize),
         view->slotCount, view->slotStride, slot0, slot1, slot2, processId, existed ? 1u : 0u);
-    return slot0 && slot1 && slot2;
+    return true;
 }
 
 void CloseDiagnosticsMapping(DWORD processId) {
@@ -559,18 +598,29 @@ bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics) {
         return false;
     }
 
+    if (!IsMappedRangeValid(header, g_diagnosticsMappedSize, &header->sequence, sizeof(header->sequence)) ||
+        !IsMappedRangeValid(header, g_diagnosticsMappedSize, &header->activeSlot, sizeof(header->activeSlot))) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics read skipped: header fields out of bounds base=%p mapped_size=%llu",
+            header, static_cast<unsigned long long>(g_diagnosticsMappedSize));
+        return false;
+    }
     for (int attempt = 0; attempt < 32; ++attempt) {
         const LONG sequenceBefore = InterlockedCompareExchange(&header->sequence, 0, 0);
         if ((sequenceBefore & 1) != 0) continue;
         const LONG active = InterlockedCompareExchange(&header->activeSlot, 0, 0);
-        if (active < 0 || active >= static_cast<LONG>(header->slotCount)) return false;
-        InternalDiagnostics* slot = GetInternalDiagnosticsSlot(header, g_diagnosticsMappedSize,
-            static_cast<std::uint32_t>(active));
-        if (!slot) {
+        if (active < 0 || active >= static_cast<LONG>(header->slotCount) ||
+            static_cast<std::size_t>(active) >= g_diagnosticsSlots.size()) return false;
+        InternalDiagnostics* slot = g_diagnosticsSlots[static_cast<std::size_t>(active)];
+        if (!IsMappedRangeValid(header, g_diagnosticsMappedSize, slot, sizeof(InternalDiagnostics))) {
+            const auto baseAddress = reinterpret_cast<std::uintptr_t>(header);
+            const auto slotAddress = reinterpret_cast<std::uintptr_t>(slot);
+            const auto rva = slot && slotAddress >= baseAddress ? slotAddress - baseAddress :
+                std::numeric_limits<std::uintptr_t>::max();
             synergylog::Write(nullptr, L"SynergyOverlay.log",
-                "Diagnostics read skipped: slot outside mapping base=%p mapped_size=%llu slot_index=%ld slot=%p slot_count=%lu slot_stride=%lu",
+                "Diagnostics read skipped: cached slot out of bounds base=%p mapped_size=%llu slot_index=%ld ptr=%p RVA=0x%llX",
                 header, static_cast<unsigned long long>(g_diagnosticsMappedSize), active, slot,
-                header->slotCount, header->slotStride);
+                static_cast<unsigned long long>(rva));
             return false;
         }
         InternalDiagnostics snapshot{};
