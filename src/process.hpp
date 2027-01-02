@@ -27,6 +27,8 @@ struct NetvarOffsets {
     std::uint64_t lifeState = 0;
     std::uint64_t team = 0;
     std::uint64_t activeWeapon = 0;
+    std::uint64_t flags = 0;
+    std::uint64_t viewOffsetZ = 0;
 };
 
 struct CachedNpc {
@@ -76,6 +78,8 @@ struct ScanStats {
     std::int32_t clientClasses = 0;
     std::int32_t netvarHealth = 0;
     std::int32_t netvarArmor = 0;
+    std::uint64_t playerFlagsOffset = 0;
+    std::uint64_t playerViewOffsetZOffset = 0;
     std::int32_t healthSample = 0;
     std::int32_t healthReadCount = 0;
     std::uint64_t healthOffset = 0;

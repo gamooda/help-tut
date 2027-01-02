@@ -36,6 +36,12 @@ struct Config {
     std::int32_t boxStyle = 1;
     std::int32_t hotkey = 0x77;
     std::int32_t renderMode = 0;
+    bool autoBhop = false;
+    bool aimbotEnabled = false;
+    float aimFov = 12.0f;
+    bool showFovCircle = false;
+    std::int32_t aimTarget = 0;
+    bool aimOnFire = true;
 };
 
 bool LoadConfig(const std::wstring& path, Config& config);

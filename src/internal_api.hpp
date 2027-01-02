@@ -29,10 +29,22 @@ struct InternalDiagnostics {
     std::uint32_t viewCountOffset = 0;
     std::uint32_t viewArrayPointerOffset = 0;
     std::uint32_t viewSingleMatrixOffset = 0;
+    std::uint32_t hookedPresent = 0;
+    std::uint32_t hookedEndScene = 0;
+    std::uint32_t hookedPresentEx = 0;
+    std::uint32_t deviceVtable = 0;
+    std::uint32_t markersDrawn = 0;
+    std::uint32_t playerFlagsOffset = 0;
+    std::uint32_t playerViewOffsetZOffset = 0;
+    std::uint32_t localPlayerIndex = 0;
+    std::uint32_t localPlayer = 0;
+    std::uint32_t entityList = 0;
+    std::uint32_t aimTarget = 0;
+    std::uint32_t aimFov = 0;
 };
 
 constexpr std::uint32_t kDiagnosticsMagic = 0x33444F53;
-constexpr std::uint32_t kDiagnosticsVersion = 3;
+constexpr std::uint32_t kDiagnosticsVersion = 4;
 constexpr std::uint32_t kDiagnosticsSlotCount = 3;
 
 struct alignas(8) InternalDiagnosticsHeader {
@@ -98,7 +110,7 @@ inline InternalDiagnostics* GetInternalDiagnosticsSlot(void* base, std::size_t m
 
 inline void BuildInternalDiagnosticsMappingName(DWORD processId, wchar_t* output, size_t capacity) {
     if (!output || capacity == 0) return;
-    swprintf_s(output, capacity, L"Local\\SynergyOverlay035.Diagnostics.%lu", processId);
+    swprintf_s(output, capacity, L"Local\\SynergyOverlay036.Diagnostics.%lu", processId);
 }
 
 struct InternalSharedSettings {
@@ -107,6 +119,12 @@ struct InternalSharedSettings {
     volatile LONG boxStyle = 1;
     volatile LONG internalVisible = 1;
     volatile LONG hotkey = VK_F8;
+    volatile LONG autoBhop = 0;
+    volatile LONG aimbotEnabled = 0;
+    volatile LONG aimFov = 12;
+    volatile LONG showFovCircle = 0;
+    volatile LONG aimTarget = 0;
+    volatile LONG aimOnFire = 1;
 };
 
-constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay035.Settings";
+constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay036.Settings";

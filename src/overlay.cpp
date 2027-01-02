@@ -10,6 +10,7 @@
 #include <string>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 
 namespace {
 ULONG_PTR g_gdiplusToken = 0;
@@ -95,7 +96,8 @@ void DrawTextOutlined(Gdiplus::Graphics& graphics, const std::wstring& text,
     graphics.DrawString(text.c_str(), -1, &font, rect, &format, &brush);
 }
 
-void RenderMarkers(const std::vector<EntityMarker>& markers, BoxStyle style, int width, int height) {
+void RenderMarkers(const std::vector<EntityMarker>& markers, BoxStyle style, int width, int height,
+    bool showFovCircle, float fovRadius) {
     std::memset(g_surfaceBits, 0, static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
 
     Gdiplus::Bitmap bitmap(width, height, width * 4, PixelFormat32bppPARGB,
@@ -107,12 +109,21 @@ void RenderMarkers(const std::vector<EntityMarker>& markers, BoxStyle style, int
 
     Gdiplus::Pen hostile(Gdiplus::Color(255, 90, 220, 150), 2.0f);
     Gdiplus::Pen friendly(Gdiplus::Color(255, 70, 160, 255), 2.0f);
+    Gdiplus::Pen fovPen(Gdiplus::Color(210, 235, 235, 245), 1.4f);
     Gdiplus::FontFamily family(L"Segoe UI");
     Gdiplus::Font font(&family, 14.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentCenter);
     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    if (showFovCircle && std::isfinite(fovRadius) && fovRadius > 1.0f) {
+        const Gdiplus::REAL diameter = std::min<Gdiplus::REAL>(
+            fovRadius * 2.0f, static_cast<Gdiplus::REAL>(std::max(width, height) * 2));
+        const Gdiplus::REAL centerX = static_cast<Gdiplus::REAL>(width) * 0.5f;
+        const Gdiplus::REAL centerY = static_cast<Gdiplus::REAL>(height) * 0.5f;
+        graphics.DrawEllipse(&fovPen, centerX - diameter * 0.5f, centerY - diameter * 0.5f, diameter, diameter);
+    }
 
     for (const auto& marker : markers) {
         Gdiplus::Pen& pen = marker.friendly ? friendly : hostile;
@@ -211,7 +222,7 @@ bool CreateOverlayWindow(HINSTANCE instance, HWND& window) {
     return true;
 }
 
-void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<EntityMarker>& markers, bool visible, BoxStyle style) {
+void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<EntityMarker>& markers, bool visible, BoxStyle style, bool showFovCircle, float fovRadius) {
     if (!window) return;
 
     const int width = bounds.right - bounds.left;
@@ -224,7 +235,7 @@ void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<Enti
 
     if (!EnsureSurface(width, height)) return;
     const auto drawStart = std::chrono::steady_clock::now();
-    RenderMarkers(markers, style, width, height);
+    RenderMarkers(markers, style, width, height, showFovCircle, fovRadius);
     const double drawMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - drawStart).count();
     if (drawMs > 2.0) LogOverlayStage("draw", drawMs);

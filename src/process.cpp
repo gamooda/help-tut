@@ -553,6 +553,10 @@ void StoreNetvar(NetvarOffsets& offsets, const std::string& name, std::uint32_t 
     else if (name == "m_iTeamNum" && offsets.team == 0) offsets.team = value;
     else if (name == "m_hActiveWeapon" && offsets.activeWeapon == 0) offsets.activeWeapon = value;
     else if ((name == "m_ArmorValue" || name == "m_iArmor") && offsets.armor == 0) offsets.armor = value;
+    else if (name == "m_fFlags" && offsets.flags == 0) offsets.flags = value;
+    else if (name == "m_vecViewOffset[2]" && offsets.viewOffsetZ == 0) offsets.viewOffsetZ = value;
+    else if ((name == "m_vecViewOffset[0]" || name == "m_vecViewOffset") && offsets.viewOffsetZ == 0)
+        offsets.viewOffsetZ = value + sizeof(float) * 2;
 }
 
 void CollectRecvProps(HANDLE process, std::uintptr_t table, std::uint32_t baseOffset,
@@ -626,6 +630,13 @@ std::unordered_map<std::string, ClientClassInfo> ReadClientClassMetadata(
     for (const auto& entry : result) {
         if (entry.second.offsets.health != 0) ++stats.netvarHealth;
         if (entry.second.offsets.armor != 0) ++stats.netvarArmor;
+        const std::string className = NormalizeClassName(entry.second.networkName);
+        if (stats.playerFlagsOffset == 0 &&
+            (className.find("baseplayer") != std::string::npos || className == "player") &&
+            entry.second.offsets.flags != 0) {
+            stats.playerFlagsOffset = entry.second.offsets.flags;
+            stats.playerViewOffsetZOffset = entry.second.offsets.viewOffsetZ;
+        }
     }
     return result;
 }
@@ -887,6 +898,8 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
     static std::unordered_map<std::string, ClientClassInfo> cachedClassMetadata;
     static std::int32_t cachedNetvarHealth = 0;
     static std::int32_t cachedNetvarArmor = 0;
+    static std::uint64_t cachedPlayerFlagsOffset = 0;
+    static std::uint64_t cachedPlayerViewOffsetZOffset = 0;
     static bool cachedMetadataReady = false;
     const auto metadataStart = std::chrono::steady_clock::now();
     if (metadataProcessId != state.processId || metadataClientBase != state.clientBase ||
@@ -898,6 +911,8 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         metadataClientSize = state.clientSize;
         cachedNetvarHealth = metadataStats.netvarHealth;
         cachedNetvarArmor = metadataStats.netvarArmor;
+        cachedPlayerFlagsOffset = metadataStats.playerFlagsOffset;
+        cachedPlayerViewOffsetZOffset = metadataStats.playerViewOffsetZOffset;
         cachedMetadataReady = true;
     }
     stats.scanMetadataMs = std::chrono::duration<double, std::milli>(
@@ -906,6 +921,8 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
     stats.clientClasses = static_cast<std::int32_t>(cachedClassMetadata.size());
     stats.netvarHealth = cachedNetvarHealth;
     stats.netvarArmor = cachedNetvarArmor;
+    stats.playerFlagsOffset = cachedPlayerFlagsOffset;
+    stats.playerViewOffsetZOffset = cachedPlayerViewOffsetZOffset;
     const auto& classMetadata = cachedClassMetadata;
 
     for (std::size_t index = 0; index < entryCount; ++index) {

@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-v0.3.5-${{ github.ref }}
+  group: ${{ github.workflow }}-v0.3.6-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -58,17 +58,30 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $main = Get-Content "src/main.cpp" -Raw
+          $overlay = Get-Content "src/overlay.cpp" -Raw
+          $config = Get-Content "config.json" -Raw
           if (-not $main.Contains("milliseconds(2500)") -or -not $main.Contains("g_cachedEntities.Publish")) {
             throw "External background scan interval or immutable cache publication changed."
+          }
+          foreach ($token in @("Auto Bhop (Space)", "Aim FOV:", "Show FOV circle", "UpdateExternalAim", "UpdateExternalBhop", "hooked_present")) {
+            if (-not $main.Contains($token)) { throw "Missing menu or External assist token: $token" }
+          }
+          if (-not $overlay.Contains("graphics.DrawEllipse(&fovPen")) { throw "External FOV circle drawing is missing." }
+          foreach ($token in @('"auto_bhop": false', '"aimbot_enabled": false', '"aim_fov": 12', '"show_fov_circle": false')) {
+            if (-not $config.Contains($token)) { throw "Missing safe default config value: $token" }
           }
           $header = Get-Content "src/internal_api.hpp" -Raw
           $injector = Get-Content "src/injector.cpp" -Raw
           $internal = Get-Content "src/internal.cpp" -Raw
+          $process = Get-Content "src/process.cpp" -Raw
           foreach ($token in @("totalSize", "slotCount", "slotStride", "kDiagnosticsRequiredSize", "GetInternalDiagnosticsSlot")) {
             if (-not $header.Contains($token)) { throw "Missing diagnostics layout token: $token" }
           }
-          if ($header.Contains("InternalDiagnosticsSharedBlock") -or $header.Contains("SynergyOverlay034.Diagnostics")) {
-            throw "Legacy diagnostics layout/name remains."
+          if ($header.Contains("InternalDiagnosticsSharedBlock") -or $header.Contains("SynergyOverlay034.Diagnostics") -or $header.Contains("SynergyOverlay035.Diagnostics") -or $header.Contains("SynergyOverlay035.Settings")) {
+            throw "Legacy diagnostics or settings mapping name remains."
+          }
+          if (-not $header.Contains("SynergyOverlay036.Diagnostics") -or -not $header.Contains("SynergyOverlay036.Settings")) {
+            throw "0.3.6 shared mapping names are missing."
           }
           if (-not $header.Contains("IsMappedRangeValid")) { throw "Mapped-range validation helper is missing." }
           if (-not $injector.Contains("MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, requiredSize)")) {
@@ -92,8 +105,20 @@ jobs:
           if (-not $internal.Contains("g_modulesInitialized.store(true, std::memory_order_release)")) {
             throw "Module initialization gate is missing."
           }
+          foreach ($token in @("ProbeDeviceFromFactory", "g_create9Routes", "g_create9ExRoutes", "PresentEx callback", "EndScene callback", "no game Present/PresentEx/EndScene callbacks observed", "VEngineClient014", "VEngineClient013", "VClientEntityList003", "UpdateInternalBhop", "UpdateInternalAim")) {
+            if (-not $internal.Contains($token)) { throw "Missing Internal runtime token: $token" }
+          }
           if (-not $internal.Contains("QueryInterface(__uuidof(IDirect3D9Ex)")) {
             throw "Wrapper factory does not query IDirect3D9Ex."
+          }
+          if (-not $process.Contains("m_fFlags") -or -not $process.Contains("m_vecViewOffset[0]")) {
+            throw "Dynamic player flags or view-offset netvar discovery is missing."
+          }
+          if (-not $internal.Contains("bone_matrix_head=unresolved target_point=collision_bounds")) {
+            throw "Aim target-point limitations are not logged."
+          }
+          if (-not $internal.Contains("frame->showFovCircle = config.showFovCircle;")) {
+            throw "Internal FOV circle is not rendered independently of the NPC cache."
           }
           if ($internal -match '(?i)0x0*10000|65536') {
             throw "Hard-coded 64 KiB diagnostics offset remains."
@@ -138,6 +163,11 @@ jobs:
             Start-Sleep -Milliseconds 200
             $injectButton = [Win32Smoke]::GetDlgItem($process.MainWindowHandle, 1013)
             if ($injectButton -eq [IntPtr]::Zero) { throw "Inject button was not created." }
+            foreach ($controlId in @(1015, 1016, 1017, 1018, 1019, 1020)) {
+              if ([Win32Smoke]::GetDlgItem($process.MainWindowHandle, $controlId) -eq [IntPtr]::Zero) {
+                throw "Missing Auto Bhop / Aimbot control ID: $controlId"
+              }
+            }
             [void][Win32Smoke]::SendMessage($process.MainWindowHandle, 0x0111, [IntPtr]1013, $injectButton)
             Start-Sleep -Milliseconds 300
             $process.Refresh()
@@ -264,7 +294,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish SynergyOverlay 0.3.5
+      - name: Publish SynergyOverlay 0.3.6
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
@@ -273,15 +303,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
           if ($LASTEXITCODE -ne 0) { throw "Unable to list releases" }
-          if ($releases -contains "v0.3.5") {
-            gh release upload v0.3.5 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
+          if ($releases -contains "v0.3.6") {
+            gh release upload v0.3.6 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create v0.3.5 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.5" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
+            gh release create v0.3.6 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.6" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Late Internal injection probes each Direct3D9/Direct3D9Ex factory wrapper class and hooks device Present/PresentEx/EndScene vtables, with logs that distinguish probe hooks from actual game callbacks. Internal uses discovered Source interfaces and m_fFlags for Auto Bhop and view-angle aiming; External uses key pulses and screen-space mouse aim. Configurable 0–180 degree FOV circle. Head target is a collision-bounds estimate, not a bone. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
           }
           if ($LASTEXITCODE -ne 0) { throw "Release publish failed" }
 
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.5'
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.6'
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
@@ -291,7 +321,7 @@ jobs:
             build/Release/SynergyInternal.dll
           generate_release_notes: false
           body: |
-            SynergyOverlay 0.3.5 Win32/x86.
+            SynergyOverlay 0.3.6 Win32/x86.
             One x86 executable provides External and Internal modes. The x86 D3D9/D3D9Ex module is shipped beside it.
             Intended only for local/co-op PvE Synergy. Not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functionality.
           make_latest: true

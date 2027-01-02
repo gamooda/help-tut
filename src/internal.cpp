@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 
@@ -36,6 +37,10 @@ using ResetExFunction = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRE
 struct InternalFrame {
     std::vector<EntityMarker> markers;
     BoxStyle style = BoxStyle::ThreeD;
+    bool showFovCircle = false;
+    float fovRadius = 0.0f;
+    int width = 0;
+    int height = 0;
 };
 
 struct Vertex {
@@ -69,6 +74,26 @@ std::atomic_ulong g_activeFactoryHooks{0};
 std::atomic_ulong g_presentCalls{0};
 std::atomic_ulong g_endSceneCalls{0};
 std::atomic_ulong g_deviceCreated{0};
+std::atomic_bool g_hookedPresent{false};
+std::atomic_bool g_hookedEndScene{false};
+std::atomic_bool g_hookedPresentEx{false};
+std::atomic<std::uintptr_t> g_deviceVtable{0};
+std::atomic_ulong g_markersDrawn{0};
+std::atomic<std::uintptr_t> g_playerFlagsOffset{0};
+std::atomic<std::uintptr_t> g_playerViewOffsetZOffset{0};
+std::atomic<std::uintptr_t> g_localPlayer{0};
+std::atomic_ulong g_localPlayerIndex{0};
+std::atomic<std::uintptr_t> g_engineClient{0};
+std::atomic<std::uintptr_t> g_clientEntityList{0};
+const char* g_engineInterfaceName = "unresolved";
+const char* g_entityListInterfaceName = "unresolved";
+std::atomic<std::uintptr_t> g_aimTarget{0};
+std::atomic<float> g_aimTargetFov{0.0f};
+std::atomic_bool g_gameInterfacesReady{false};
+std::atomic_ulong g_deviceProbeAttempts{0};
+std::vector<Create9Function> g_create9Routes;
+std::vector<Create9ExFunction> g_create9ExRoutes;
+std::unordered_set<std::uintptr_t> g_probedFactoryVtables;
 std::atomic_ulong g_createDeviceCalls{0};
 std::atomic_ulong g_createDeviceExCalls{0};
 std::atomic<std::uintptr_t> g_lastFactoryObject{0};
@@ -107,6 +132,11 @@ HANDLE g_sharedSettingsMapping = nullptr;
 std::vector<ImportPatch> g_importPatches;
 std::vector<ImportPatch> g_vtablePatches;
 std::mutex g_patchMutex;
+std::mutex g_deviceProbeMutex;
+bool g_probeWindowClassRegistered = false;
+bool g_bhopWasGrounded = false;
+std::chrono::steady_clock::time_point g_nextLocalPlayerUpdate{};
+std::chrono::steady_clock::time_point g_nextAimLog{};
 Create9Function g_originalCreate9 = nullptr;
 Create9ExFunction g_originalCreate9Ex = nullptr;
 Create9Function g_exportCreate9 = nullptr;
@@ -340,6 +370,18 @@ InternalDiagnostics BuildDiagnosticsSnapshot() {
     diagnostics.viewCountOffset = static_cast<std::uint32_t>(g_viewCountOffset.load(std::memory_order_acquire));
     diagnostics.viewArrayPointerOffset = static_cast<std::uint32_t>(g_viewArrayPointerOffset.load(std::memory_order_acquire));
     diagnostics.viewSingleMatrixOffset = static_cast<std::uint32_t>(g_viewSingleMatrixOffset.load(std::memory_order_acquire));
+    diagnostics.hookedPresent = g_hookedPresent.load(std::memory_order_acquire) ? 1u : 0u;
+    diagnostics.hookedEndScene = g_hookedEndScene.load(std::memory_order_acquire) ? 1u : 0u;
+    diagnostics.hookedPresentEx = g_hookedPresentEx.load(std::memory_order_acquire) ? 1u : 0u;
+    diagnostics.deviceVtable = static_cast<std::uint32_t>(g_deviceVtable.load(std::memory_order_acquire));
+    diagnostics.markersDrawn = static_cast<std::uint32_t>(g_markersDrawn.load(std::memory_order_acquire));
+    diagnostics.playerFlagsOffset = static_cast<std::uint32_t>(g_playerFlagsOffset.load(std::memory_order_acquire));
+    diagnostics.playerViewOffsetZOffset = static_cast<std::uint32_t>(g_playerViewOffsetZOffset.load(std::memory_order_acquire));
+    diagnostics.localPlayerIndex = static_cast<std::uint32_t>(g_localPlayerIndex.load(std::memory_order_acquire));
+    diagnostics.localPlayer = static_cast<std::uint32_t>(g_localPlayer.load(std::memory_order_acquire));
+    diagnostics.entityList = static_cast<std::uint32_t>(g_clientEntityList.load(std::memory_order_acquire));
+    diagnostics.aimTarget = static_cast<std::uint32_t>(g_aimTarget.load(std::memory_order_acquire));
+    diagnostics.aimFov = static_cast<std::uint32_t>(std::lround(g_aimTargetFov.load(std::memory_order_acquire) * 100.0f));
     return diagnostics;
 }
 
@@ -638,7 +680,10 @@ bool RenderFrame(IDirect3DDevice9* device) {
     if (!g_visible.load(std::memory_order_acquire) ||
         g_deviceLost.load(std::memory_order_acquire)) return false;
     auto frame = g_frame.load(std::memory_order_acquire);
-    if (!frame || frame->markers.empty()) return false;
+    if (!frame || (frame->markers.empty() && !frame->showFovCircle)) {
+        g_markersDrawn.store(0, std::memory_order_release);
+        return false;
+    }
     if (FAILED(device->TestCooperativeLevel())) return false;
 
     IDirect3DStateBlock9* state = nullptr;
@@ -700,6 +745,23 @@ bool RenderFrame(IDirect3DDevice9* device) {
         }
     }
 
+    if (frame->showFovCircle && std::isfinite(frame->fovRadius) && frame->fovRadius > 1.0f &&
+        frame->width > 0 && frame->height > 0) {
+        constexpr int segments = 72;
+        const float centerX = static_cast<float>(frame->width) * 0.5f;
+        const float centerY = static_cast<float>(frame->height) * 0.5f;
+        for (int index = 0; index < segments; ++index) {
+            const float a0 = static_cast<float>(index) * 6.28318530718f / segments;
+            const float a1 = static_cast<float>(index + 1) * 6.28318530718f / segments;
+            AddLine(lines,
+                centerX + std::cos(a0) * frame->fovRadius,
+                centerY + std::sin(a0) * frame->fovRadius,
+                centerX + std::cos(a1) * frame->fovRadius,
+                centerY + std::sin(a1) * frame->fovRadius,
+                D3DCOLOR_ARGB(210, 235, 235, 245));
+        }
+    }
+
     bool drew = false;
     if (!lines.empty()) {
         drew = SUCCEEDED(device->DrawPrimitiveUP(D3DPT_LINELIST,
@@ -712,6 +774,8 @@ bool RenderFrame(IDirect3DDevice9* device) {
 
     state->Apply();
     state->Release();
+    g_markersDrawn.store(drew ? static_cast<unsigned long>(frame->markers.size()) : 0ul,
+        std::memory_order_release);
     return drew;
 }
 void EnterHook() {
@@ -864,7 +928,9 @@ void* OriginalForVtable(void* object, std::size_t index, void* fallback) {
 }
 
 bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
-    if (!device) return false;
+    if (!device || !IsReadableAddress(device, sizeof(void*))) return false;
+    void** table = *reinterpret_cast<void***>(device);
+    if (!table || !IsReadableAddress(table, (isEx ? 133u : 43u) * sizeof(void*))) return false;
     const bool present = PatchVtable(device, 17, reinterpret_cast<void*>(&HookPresent),
         reinterpret_cast<void**>(&g_originalPresent));
     const bool endScene = PatchVtable(device, 42, reinterpret_cast<void*>(&HookEndScene),
@@ -880,8 +946,11 @@ bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
             reinterpret_cast<void**>(&g_originalResetEx));
     }
     const bool installed = present || endScene || presentEx;
+    g_hookedPresent.store(present || g_hookedPresent.load(std::memory_order_acquire), std::memory_order_release);
+    g_hookedEndScene.store(endScene || g_hookedEndScene.load(std::memory_order_acquire), std::memory_order_release);
+    g_hookedPresentEx.store(presentEx || g_hookedPresentEx.load(std::memory_order_acquire), std::memory_order_release);
+    g_deviceVtable.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
     if (installed) g_hookInstalled.store(true, std::memory_order_release);
-    void** table = IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr;
     wchar_t modulePath[1024]{};
     DescribeAddressModule(table, modulePath, _countof(modulePath));
     synergylog::Write(g_module, L"SynergyInternal.log",
@@ -894,6 +963,339 @@ bool PatchDevice(IDirect3DDevice9* device, bool isEx) {
         isEx ? OriginalForVtable(device, 121, reinterpret_cast<void*>(g_originalPresentEx)) : nullptr,
         isEx ? OriginalForVtable(device, 132, reinterpret_cast<void*>(g_originalResetEx)) : nullptr);
     return installed;
+}
+
+LRESULT CALLBACK D3DProbeWindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+HWND CreateD3DProbeWindow() {
+    if (!g_probeWindowClassRegistered) {
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = D3DProbeWindowProcedure;
+        cls.hInstance = g_module;
+        cls.lpszClassName = L"SynergyOverlay036D3DProbe";
+        if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
+        g_probeWindowClassRegistered = true;
+    }
+    return CreateWindowExW(0, L"SynergyOverlay036D3DProbe", L"", WS_POPUP,
+        0, 0, 64, 64, nullptr, nullptr, g_module, nullptr);
+}
+
+bool ProbeDeviceFromFactory(IDirect3D9* baseFactory, IDirect3D9Ex* exFactory, const char* source) {
+    std::lock_guard<std::mutex> guard(g_deviceProbeMutex);
+    if (g_stop.load(std::memory_order_acquire)) return false;
+    void* factoryObject = exFactory ? static_cast<void*>(exFactory) : static_cast<void*>(baseFactory);
+    if (!IsReadableAddress(factoryObject, sizeof(void*))) return false;
+    void** factoryVtable = *reinterpret_cast<void***>(factoryObject);
+    if (!factoryVtable || !IsReadableAddress(factoryVtable, 21 * sizeof(void*))) return false;
+    const auto factoryKey = reinterpret_cast<std::uintptr_t>(factoryVtable);
+    if (g_probedFactoryVtables.find(factoryKey) != g_probedFactoryVtables.end()) return true;
+    HWND window = CreateD3DProbeWindow();
+    if (!window) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "device probe window creation failed source=%s error=%lu",
+            source ? source : "unknown", GetLastError());
+        return false;
+    }
+    D3DPRESENT_PARAMETERS parameters{};
+    parameters.BackBufferWidth = 64;
+    parameters.BackBufferHeight = 64;
+    parameters.BackBufferFormat = D3DFMT_UNKNOWN;
+    parameters.BackBufferCount = 1;
+    parameters.MultiSampleType = D3DMULTISAMPLE_NONE;
+    parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    parameters.hDeviceWindow = window;
+    parameters.Windowed = TRUE;
+    parameters.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
+    bool hooked = false;
+    HRESULT status = D3DERR_NOTAVAILABLE;
+    if (exFactory) {
+        IDirect3DDevice9Ex* device = nullptr;
+        status = exFactory->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &parameters, nullptr, &device);
+        if (SUCCEEDED(status) && device) {
+            void** deviceTable = IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr;
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "device probe CreateDeviceEx source=%s status=0x%08lX device=%p vtable=%p",
+                source ? source : "unknown", static_cast<unsigned long>(status), device, deviceTable);
+            hooked = PatchDevice(device, true);
+            device->Release();
+        }
+    }
+    if (!hooked && baseFactory) {
+        IDirect3DDevice9* device = nullptr;
+        status = baseFactory->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &parameters, &device);
+        if (SUCCEEDED(status) && device) {
+            void** deviceTable = IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr;
+            synergylog::Write(g_module, L"SynergyInternal.log",
+                "device probe CreateDevice fallback source=%s status=0x%08lX device=%p vtable=%p",
+                source ? source : "unknown", static_cast<unsigned long>(status), device, deviceTable);
+            hooked = PatchDevice(device, false) || hooked;
+            device->Release();
+        }
+    }
+    DestroyWindow(window);
+    if (hooked) g_probedFactoryVtables.insert(factoryKey);
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "device vtable class probe complete source=%s factory=%p factory_vtable=%p status=0x%08lX temporary_device_hooked=%u hooked_present=%u hooked_endscene=%u hooked_presentex=%u device_vtable=%p",
+        source ? source : "unknown", factoryObject, factoryVtable, static_cast<unsigned long>(status), hooked ? 1u : 0u,
+        g_hookedPresent.load(std::memory_order_acquire) ? 1u : 0u,
+        g_hookedEndScene.load(std::memory_order_acquire) ? 1u : 0u,
+        g_hookedPresentEx.load(std::memory_order_acquire) ? 1u : 0u,
+        reinterpret_cast<void*>(g_deviceVtable.load(std::memory_order_acquire)));
+    return hooked;
+}
+
+using CreateInterfaceFunction = void* (__cdecl*)(const char*, int*);
+using GetLocalPlayerFunction = int (__thiscall*)(void*);
+using GetClientEntityFunction = void* (__thiscall*)(void*, int);
+using GetViewAnglesFunction = void (__thiscall*)(void*, float*);
+using SetViewAnglesFunction = void (__thiscall*)(void*, float*);
+
+struct InternalVector3 {
+    float x;
+    float y;
+    float z;
+};
+
+bool InitializeSourceInterfaces() {
+    if (g_gameInterfacesReady.load(std::memory_order_acquire)) return true;
+    HMODULE engineModule = GetModuleHandleW(L"engine.dll");
+    HMODULE clientModule = GetModuleHandleW(L"client.dll");
+    auto engineCreate = engineModule ?
+        reinterpret_cast<CreateInterfaceFunction>(GetProcAddress(engineModule, "CreateInterface")) : nullptr;
+    auto clientCreate = clientModule ?
+        reinterpret_cast<CreateInterfaceFunction>(GetProcAddress(clientModule, "CreateInterface")) : nullptr;
+    if (!engineCreate || !clientCreate) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Source interfaces unavailable engine=%p client=%p engine_CreateInterface=%p client_CreateInterface=%p",
+            engineModule, clientModule, engineCreate, clientCreate);
+        return false;
+    }
+    struct InterfaceCandidate {
+        const char* name;
+        void* object;
+        int result;
+    };
+    const char* engineNames[] = {"VEngineClient014", "VEngineClient013", "VEngineClient012"};
+    const char* entityNames[] = {"VClientEntityList003", "VClientEntityList002"};
+    InterfaceCandidate engineCandidate{"unresolved", nullptr, -1};
+    InterfaceCandidate entityCandidate{"unresolved", nullptr, -1};
+    for (const char* name : engineNames) {
+        int result = -1;
+        void* object = engineCreate(name, &result);
+        if (object && IsReadableAddress(object, sizeof(void*))) {
+            engineCandidate = {name, object, result};
+            break;
+        }
+    }
+    for (const char* name : entityNames) {
+        int result = -1;
+        void* object = clientCreate(name, &result);
+        if (object && IsReadableAddress(object, sizeof(void*))) {
+            entityCandidate = {name, object, result};
+            break;
+        }
+    }
+    if (!engineCandidate.object || !entityCandidate.object) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Source interface creation failed engine_interface=%s object=%p result=%d entity_interface=%s object=%p result=%d",
+            engineCandidate.name, engineCandidate.object, engineCandidate.result,
+            entityCandidate.name, entityCandidate.object, entityCandidate.result);
+        return false;
+    }
+    void* engineClient = engineCandidate.object;
+    void* entityList = entityCandidate.object;
+    void** engineVtable = *reinterpret_cast<void***>(engineClient);
+    void** entityListVtable = *reinterpret_cast<void***>(entityList);
+    if (!engineVtable || !entityListVtable ||
+        !IsReadableAddress(engineVtable, 21 * sizeof(void*)) ||
+        !IsReadableAddress(entityListVtable, 4 * sizeof(void*)) ||
+        !IsExecutableAddress(engineVtable[12]) ||
+        !IsExecutableAddress(engineVtable[19]) ||
+        !IsExecutableAddress(engineVtable[20]) ||
+        !IsExecutableAddress(entityListVtable[3])) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "Source interface vtable validation failed engine_interface=%s engine=%p engine_vtable=%p entity_interface=%s entity_list=%p entity_vtable=%p",
+            engineCandidate.name, engineClient, engineVtable, entityCandidate.name, entityList, entityListVtable);
+        return false;
+    }
+    g_engineInterfaceName = engineCandidate.name;
+    g_entityListInterfaceName = entityCandidate.name;
+    g_engineClient.store(reinterpret_cast<std::uintptr_t>(engineClient), std::memory_order_release);
+    g_clientEntityList.store(reinterpret_cast<std::uintptr_t>(entityList), std::memory_order_release);
+    g_gameInterfacesReady.store(true, std::memory_order_release);
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "Source interfaces ready engine_interface=%s object=%p vtable=%p GetLocalPlayer=+12 GetViewAngles=+19 SetViewAngles=+20 entity_interface=%s object=%p vtable=%p GetClientEntity=+3",
+        g_engineInterfaceName, engineClient, engineVtable, g_entityListInterfaceName, entityList, entityListVtable);
+    return true;
+}
+
+void* RefreshLocalPlayer() {
+    if (!g_gameInterfacesReady.load(std::memory_order_acquire)) return nullptr;
+    void* engineClient = reinterpret_cast<void*>(g_engineClient.load(std::memory_order_acquire));
+    void* entityList = reinterpret_cast<void*>(g_clientEntityList.load(std::memory_order_acquire));
+    if (!IsReadableAddress(engineClient, sizeof(void*)) || !IsReadableAddress(entityList, sizeof(void*))) return nullptr;
+    void** engineVtable = *reinterpret_cast<void***>(engineClient);
+    void** entityVtable = *reinterpret_cast<void***>(entityList);
+    if (!IsReadableAddress(engineVtable, 13 * sizeof(void*)) ||
+        !IsReadableAddress(entityVtable, 4 * sizeof(void*))) return nullptr;
+    auto getLocalPlayer = reinterpret_cast<GetLocalPlayerFunction>(engineVtable[12]);
+    auto getClientEntity = reinterpret_cast<GetClientEntityFunction>(entityVtable[3]);
+    if (!IsExecutableAddress(reinterpret_cast<void*>(getLocalPlayer)) ||
+        !IsExecutableAddress(reinterpret_cast<void*>(getClientEntity))) return nullptr;
+    const int index = getLocalPlayer(engineClient);
+    void* localPlayer = index > 0 ? getClientEntity(entityList, index) : nullptr;
+    if (!localPlayer || !IsReadableAddress(localPlayer, sizeof(void*))) {
+        g_localPlayerIndex.store(index > 0 ? static_cast<unsigned long>(index) : 0ul, std::memory_order_release);
+        g_localPlayer.store(0, std::memory_order_release);
+        return nullptr;
+    }
+    const auto previous = g_localPlayer.load(std::memory_order_acquire);
+    g_localPlayerIndex.store(static_cast<unsigned long>(index), std::memory_order_release);
+    g_localPlayer.store(reinterpret_cast<std::uintptr_t>(localPlayer), std::memory_order_release);
+    if (previous != reinterpret_cast<std::uintptr_t>(localPlayer)) {
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "local player resolved index=%d entity=%p entity_list_interface=%p flags_offset=0x%llX view_offset_z=0x%llX",
+            index, localPlayer, reinterpret_cast<void*>(g_clientEntityList.load(std::memory_order_acquire)),
+            static_cast<unsigned long long>(g_playerFlagsOffset.load(std::memory_order_acquire)),
+            static_cast<unsigned long long>(g_playerViewOffsetZOffset.load(std::memory_order_acquire)));
+    }
+    return localPlayer;
+}
+
+bool ReadInternalValue(std::uintptr_t address, void* output, SIZE_T size) {
+    if (!g_process.handle || !address || !output || size == 0) return false;
+    SIZE_T bytesRead = 0;
+    return ReadProcessMemory(g_process.handle, reinterpret_cast<LPCVOID>(address),
+        output, size, &bytesRead) != FALSE && bytesRead == size;
+}
+
+template<typename T>
+bool ReadInternalValue(std::uintptr_t address, T& value) {
+    return ReadInternalValue(address, &value, sizeof(T));
+}
+
+bool IsGameWindowForeground() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD processId = 0;
+    GetWindowThreadProcessId(foreground, &processId);
+    return processId == GetCurrentProcessId();
+}
+
+void PulseSpaceKey() {
+    INPUT input[2]{};
+    input[0].type = INPUT_KEYBOARD;
+    input[0].ki.wVk = VK_SPACE;
+    input[0].ki.dwFlags = KEYEVENTF_KEYUP;
+    input[1].type = INPUT_KEYBOARD;
+    input[1].ki.wVk = VK_SPACE;
+    SendInput(2, input, sizeof(INPUT));
+}
+
+float NormalizeYaw(float angle) {
+    while (angle > 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+    return angle;
+}
+
+float CalculateFovRadius(int width, int height, float fov) {
+    if (width <= 0 || height <= 0 || fov <= 0.0f) return 0.0f;
+    if (fov >= 179.0f) return static_cast<float>(std::max(width, height));
+    constexpr float radians = 0.00872664625997f;
+    const float value = static_cast<float>(height) * 0.5f *
+        std::tan(std::clamp(fov, 0.0f, 179.0f) * radians);
+    return std::clamp(value, 0.0f, static_cast<float>(std::max(width, height)));
+}
+
+void UpdateInternalBhop(const Config& config) {
+    if (!config.autoBhop || !IsGameWindowForeground() ||
+        (GetAsyncKeyState(VK_SPACE) & 0x8000) == 0) {
+        g_bhopWasGrounded = false;
+        return;
+    }
+    const auto flagsOffset = g_playerFlagsOffset.load(std::memory_order_acquire);
+    void* localPlayer = reinterpret_cast<void*>(g_localPlayer.load(std::memory_order_acquire));
+    if (!localPlayer || flagsOffset == 0) return;
+    std::int32_t flags = 0;
+    if (!ReadInternalValue(reinterpret_cast<std::uintptr_t>(localPlayer) + flagsOffset, flags)) return;
+    const bool grounded = (flags & 1) != 0;
+    if (grounded && !g_bhopWasGrounded) PulseSpaceKey();
+    g_bhopWasGrounded = grounded;
+}
+
+void UpdateInternalAim(const Config& config, const std::vector<WorldNpc>& entities) {
+    if (!config.aimbotEnabled || (config.aimOnFire &&
+        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) || !IsGameWindowForeground() ||
+        !g_gameInterfacesReady.load(std::memory_order_acquire)) return;
+    const auto viewOffset = g_playerViewOffsetZOffset.load(std::memory_order_acquire);
+    if (viewOffset == 0) return;
+    void* localPlayer = reinterpret_cast<void*>(g_localPlayer.load(std::memory_order_acquire));
+    if (!localPlayer) localPlayer = RefreshLocalPlayer();
+    if (!localPlayer) return;
+    InternalVector3 localOrigin{};
+    float eyeOffset = 0.0f;
+    if (!ReadInternalValue(reinterpret_cast<std::uintptr_t>(localPlayer) + config.originOffset, localOrigin) ||
+        !ReadInternalValue(reinterpret_cast<std::uintptr_t>(localPlayer) + viewOffset, eyeOffset) ||
+        !std::isfinite(eyeOffset) || std::abs(eyeOffset) > 256.0f) return;
+    void* engineClient = reinterpret_cast<void*>(g_engineClient.load(std::memory_order_acquire));
+    if (!IsReadableAddress(engineClient, sizeof(void*))) return;
+    void** vtable = *reinterpret_cast<void***>(engineClient);
+    if (!IsReadableAddress(vtable, 21 * sizeof(void*)) ||
+        !IsExecutableAddress(vtable[19]) || !IsExecutableAddress(vtable[20])) return;
+    auto getViewAngles = reinterpret_cast<GetViewAnglesFunction>(vtable[19]);
+    auto setViewAngles = reinterpret_cast<SetViewAnglesFunction>(vtable[20]);
+    float current[3]{};
+    getViewAngles(engineClient, current);
+    const float eyeZ = localOrigin.z + eyeOffset;
+    float bestFov = config.aimFov;
+    float bestPitch = 0.0f;
+    float bestYaw = 0.0f;
+    std::uintptr_t bestTarget = 0;
+    for (const auto& entity : entities) {
+        if (entity.friendly || !std::isfinite(entity.origin[0]) ||
+            !std::isfinite(entity.origin[1]) || !std::isfinite(entity.origin[2])) continue;
+        const float targetX = entity.origin[0] + (entity.mins[0] + entity.maxs[0]) * 0.5f;
+        const float targetY = entity.origin[1] + (entity.mins[1] + entity.maxs[1]) * 0.5f;
+        const float targetZ = entity.origin[2] + (config.aimTarget == 0 ?
+            entity.maxs[2] * 0.9f : (entity.mins[2] + entity.maxs[2]) * 0.5f);
+        const float dx = targetX - localOrigin.x;
+        const float dy = targetY - localOrigin.y;
+        const float dz = targetZ - eyeZ;
+        const float horizontal = std::sqrt(dx * dx + dy * dy);
+        if (horizontal < 1.0f) continue;
+        const float pitch = -std::atan2(dz, horizontal) * 57.2957795131f;
+        const float yaw = std::atan2(dy, dx) * 57.2957795131f;
+        const float pitchDelta = pitch - current[0];
+        const float yawDelta = NormalizeYaw(yaw - current[1]);
+        const float fov = std::sqrt(pitchDelta * pitchDelta + yawDelta * yawDelta);
+        if (std::isfinite(fov) && fov < bestFov) {
+            bestFov = fov;
+            bestPitch = pitch;
+            bestYaw = yaw;
+            bestTarget = entity.identity;
+        }
+    }
+    g_aimTarget.store(bestTarget, std::memory_order_release);
+    g_aimTargetFov.store(bestTarget ? bestFov : 0.0f, std::memory_order_release);
+    if (!bestTarget) return;
+    float nextAngles[3]{
+        std::clamp(current[0] + (bestPitch - current[0]) * 0.22f, -89.0f, 89.0f),
+        NormalizeYaw(current[1] + NormalizeYaw(bestYaw - current[1]) * 0.22f),
+        0.0f
+    };
+    setViewAngles(engineClient, nextAngles);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= g_nextAimLog) {
+        g_nextAimLog = now + std::chrono::seconds(2);
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "aim target=%p fov=%.2f target_mode=%s view_angles_iface=%s pitch=%.2f yaw=%.2f bone_matrix_head=unresolved target_point=collision_bounds",
+            reinterpret_cast<void*>(bestTarget), bestFov, config.aimTarget == 0 ? "head_estimate" : "chest",
+            g_engineInterfaceName, nextAngles[0], nextAngles[1]);
+    }
 }
 
 bool PatchFactory(IDirect3D9* d3d, bool isEx, const char* source) {
@@ -945,13 +1347,14 @@ bool PatchFactoryInterfaces(IDirect3D9* d3d, const char* source) {
             "factory QueryInterface IDirect3D9Ex source=%s result=0x%08lX object=%p vtable=%p",
             source ? source : "unknown", static_cast<unsigned long>(queryStatus), d3dEx, exTable);
         const bool exPatched = PatchFactory(d3dEx, true, "QueryInterface IDirect3D9Ex wrapper factory");
+        const bool devicePatched = ProbeDeviceFromFactory(d3d, d3dEx, source);
         d3dEx->Release();
-        return basePatched || exPatched;
+        return basePatched || exPatched || devicePatched;
     }
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "factory QueryInterface IDirect3D9Ex source=%s result=0x%08lX object=%p; CreateDeviceEx not exposed by this factory",
+        "factory QueryInterface IDirect3D9Ex source=%s result=0x%08lX object=%p; probing base CreateDevice route",
         source ? source : "unknown", static_cast<unsigned long>(queryStatus), d3d);
-    return basePatched;
+    return ProbeDeviceFromFactory(d3d, nullptr, source) || basePatched;
 }
 
 IDirect3D9* WINAPI HookDirect3DCreate9(UINT sdkVersion) {
@@ -989,8 +1392,10 @@ HRESULT WINAPI HookDirect3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** result) {
             "Direct3DCreate9Ex callback #%lu status=0x%08lX factory=%p vtable=%p original=%p",
             factoryCall, static_cast<unsigned long>(status), object, table, reinterpret_cast<void*>(original));
     }
-    if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire))
+    if (SUCCEEDED(status) && result && *result && !g_stop.load(std::memory_order_acquire)) {
         PatchFactory(*result, true, "IAT Direct3DCreate9Ex wrapper callback");
+        ProbeDeviceFromFactory(nullptr, *result, "IAT Direct3DCreate9Ex wrapper callback");
+    }
     LeaveHook();
     g_activeFactoryHooks.fetch_sub(1, std::memory_order_acq_rel);
     return status;
@@ -1065,15 +1470,16 @@ bool RenderAtPresent(IDirect3DDevice9* device) {
 HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device) {
     EnterHook();
     const unsigned long callIndex = g_endSceneCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "EndScene callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
-        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
-        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
-        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) &&
         !g_endSceneObserved.exchange(true, std::memory_order_acq_rel)) {
         g_frameRendered.store(RenderFrame(device), std::memory_order_release);
     }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "EndScene callback #%lu device=%p vtable=%p markers_drawn=%lu matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        static_cast<unsigned long>(g_markersDrawn.load(std::memory_order_acquire)),
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     const auto original = reinterpret_cast<EndSceneFunction>(
         OriginalForVtable(device, 42, reinterpret_cast<void*>(g_originalEndScene)));
     const HRESULT result = original ? original(device) : D3D_OK;
@@ -1085,14 +1491,15 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* sour
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion) {
     EnterHook();
     const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "Present callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
-        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
-        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
-        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
     }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "Present callback #%lu device=%p vtable=%p markers_drawn=%lu matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        static_cast<unsigned long>(g_markersDrawn.load(std::memory_order_acquire)),
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     const auto original = reinterpret_cast<PresentFunction>(
         OriginalForVtable(device, 17, reinterpret_cast<void*>(g_originalPresent)));
     const HRESULT result = original ? original(device, source, destination, overrideWindow, dirtyRegion) : D3DERR_INVALIDCALL;
@@ -1112,14 +1519,15 @@ HRESULT STDMETHODCALLTYPE HookPresentEx(IDirect3DDevice9Ex* device, const RECT* 
     EnterHook();
     g_d3d9ExDetected.store(1, std::memory_order_release);
     const unsigned long callIndex = g_presentCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (callIndex <= 10) synergylog::Write(g_module, L"SynergyInternal.log",
-        "PresentEx callback #%lu device=%p vtable=%p matrix_valid=%u entities=%lu",
-        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
-        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
-        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     if (!g_stop.load(std::memory_order_acquire) && !g_endSceneObserved.load(std::memory_order_acquire)) {
         RenderAtPresent(device);
     }
+    synergylog::Write(g_module, L"SynergyInternal.log",
+        "PresentEx callback #%lu device=%p vtable=%p markers_drawn=%lu matrix_valid=%u entities=%lu",
+        callIndex, device, IsReadableAddress(device, sizeof(void*)) ? *reinterpret_cast<void***>(device) : nullptr,
+        static_cast<unsigned long>(g_markersDrawn.load(std::memory_order_acquire)),
+        g_matrixValid.load(std::memory_order_acquire) ? 1u : 0u,
+        static_cast<unsigned long>(g_entityCount.load(std::memory_order_acquire)));
     const auto original = reinterpret_cast<PresentExFunction>(
         OriginalForVtable(device, 121, reinterpret_cast<void*>(g_originalPresentEx)));
     const HRESULT result = original ?
@@ -1218,10 +1626,19 @@ bool PatchModuleImports(HMODULE module, DWORD moduleSize) {
             void* previousValue = *slot;
             if (PatchSlot(slot, replacement, original, g_importPatches, name, exportAddress)) {
                 found = true;
-                if (isCreate9)
+                if (isCreate9) {
                     g_create9IatHooks.fetch_add(1, std::memory_order_relaxed);
-                else
+                    const auto route = reinterpret_cast<Create9Function>(previousValue);
+                    if (route && route != g_exportCreate9 &&
+                        std::find(g_create9Routes.begin(), g_create9Routes.end(), route) == g_create9Routes.end())
+                        g_create9Routes.push_back(route);
+                } else {
                     g_create9ExIatHooks.fetch_add(1, std::memory_order_relaxed);
+                    const auto route = reinterpret_cast<Create9ExFunction>(previousValue);
+                    if (route && route != g_exportCreate9Ex &&
+                        std::find(g_create9ExRoutes.begin(), g_create9ExRoutes.end(), route) == g_create9ExRoutes.end())
+                        g_create9ExRoutes.push_back(route);
+                }
                 synergylog::Write(g_module, L"SynergyInternal.log",
                     "IAT factory route module=%p function=%s export=%p slot=%p original=%p previous=%p replacement=%p",
                     module, name, exportAddress, slot, original ? *original : previousValue,
@@ -1294,11 +1711,36 @@ bool InstallFactoryHooks() {
         const HRESULT result = g_exportCreate9Ex(D3D_SDK_VERSION, &d3dEx);
         if (SUCCEEDED(result) && d3dEx) {
             factoryHooked = PatchFactory(d3dEx, true, "d3d9.dll Direct3DCreate9Ex export probe") || factoryHooked;
+            factoryHooked = ProbeDeviceFromFactory(nullptr, d3dEx, "d3d9.dll Direct3DCreate9Ex export probe") || factoryHooked;
             d3dEx->Release();
         } else {
             synergylog::Write(g_module, L"SynergyInternal.log",
                 "Direct3DCreate9Ex export probe failed result=0x%08lX", static_cast<unsigned long>(result));
         }
+    }
+
+    for (std::size_t index = 0; index < g_create9Routes.size(); ++index) {
+        IDirect3D9* wrapperFactory = g_create9Routes[index](D3D_SDK_VERSION);
+        if (!wrapperFactory) continue;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "late factory route probe Direct3DCreate9 index=%llu route=%p factory=%p vtable=%p",
+            static_cast<unsigned long long>(index), reinterpret_cast<void*>(g_create9Routes[index]),
+            wrapperFactory, IsReadableAddress(wrapperFactory, sizeof(void*)) ? *reinterpret_cast<void***>(wrapperFactory) : nullptr);
+        factoryHooked = PatchFactoryInterfaces(wrapperFactory, "late IAT Direct3DCreate9 route") || factoryHooked;
+        wrapperFactory->Release();
+    }
+    for (std::size_t index = 0; index < g_create9ExRoutes.size(); ++index) {
+        IDirect3D9Ex* wrapperFactory = nullptr;
+        const HRESULT status = g_create9ExRoutes[index](D3D_SDK_VERSION, &wrapperFactory);
+        if (!SUCCEEDED(status) || !wrapperFactory) continue;
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "late factory route probe Direct3DCreate9Ex index=%llu route=%p status=0x%08lX factory=%p vtable=%p",
+            static_cast<unsigned long long>(index), reinterpret_cast<void*>(g_create9ExRoutes[index]),
+            static_cast<unsigned long>(status), wrapperFactory,
+            IsReadableAddress(wrapperFactory, sizeof(void*)) ? *reinterpret_cast<void***>(wrapperFactory) : nullptr);
+        PatchFactory(wrapperFactory, true, "late IAT Direct3DCreate9Ex route");
+        factoryHooked = ProbeDeviceFromFactory(nullptr, wrapperFactory, "late IAT Direct3DCreate9Ex route") || factoryHooked;
+        wrapperFactory->Release();
     }
 
     synergylog::Write(g_module, L"SynergyInternal.log",
@@ -1325,11 +1767,23 @@ bool InstallFactoryHooks() {
         synergylog::Write(g_module, L"SynergyInternal.log", "No D3D9 factory or import hooks installed");
         return false;
     }
+    if (!g_hookedPresent.load(std::memory_order_acquire) &&
+        !g_hookedPresentEx.load(std::memory_order_acquire) &&
+        !g_hookedEndScene.load(std::memory_order_acquire)) {
+        g_lastError.store(4, std::memory_order_release);
+        synergylog::Write(g_module, L"SynergyInternal.log",
+            "device callback hooks were not installed on any probed vtable class; Present/PresentEx/EndScene will not be observed until a usable wrapper device vtable is found");
+    }
 
     g_hookInstalled.store(true, std::memory_order_release);
     g_lastError.store(3, std::memory_order_release);
     synergylog::Write(g_module, L"SynergyInternal.log",
-        "Factory hooks installed; live device vtable hooks attach when CreateDevice is called");
+        "Factory hooks installed; probed_device_vtable_classes=%llu hooked_present=%u hooked_endscene=%u hooked_presentex=%u device_vtable=%p",
+        static_cast<unsigned long long>(g_probedFactoryVtables.size()),
+        g_hookedPresent.load(std::memory_order_acquire) ? 1u : 0u,
+        g_hookedEndScene.load(std::memory_order_acquire) ? 1u : 0u,
+        g_hookedPresentEx.load(std::memory_order_acquire) ? 1u : 0u,
+        reinterpret_cast<void*>(g_deviceVtable.load(std::memory_order_acquire)));
     return true;
 }
 
@@ -1439,6 +1893,8 @@ void InternalWorker() {
 
     auto nextAttach = std::chrono::steady_clock::time_point{};
     auto nextScan = std::chrono::steady_clock::time_point{};
+    auto nextDeviceCallbackLog = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    bool deviceCallbackObserved = false;
     auto cached = std::make_shared<const std::vector<CachedNpc>>();
     g_cachedEntities.store(cached, std::memory_order_release);
     ScanStats scanStats{};
@@ -1454,6 +1910,16 @@ void InternalWorker() {
             &g_sharedSettings->boxStyle, static_cast<LONG>(config.boxStyle), "boxStyle");
         config.internalVisible = ReadSharedSetting(
             &g_sharedSettings->internalVisible, config.internalVisible ? 1 : 0, "internalVisible") != 0;
+        config.autoBhop = ReadSharedSetting(&g_sharedSettings->autoBhop, config.autoBhop ? 1 : 0, "autoBhop") != 0;
+        config.aimbotEnabled = ReadSharedSetting(&g_sharedSettings->aimbotEnabled, config.aimbotEnabled ? 1 : 0, "aimbotEnabled") != 0;
+        config.aimFov = std::clamp(static_cast<float>(ReadSharedSetting(
+            &g_sharedSettings->aimFov, static_cast<LONG>(std::lround(config.aimFov)), "aimFov")), 0.0f, 180.0f);
+        config.showFovCircle = ReadSharedSetting(
+            &g_sharedSettings->showFovCircle, config.showFovCircle ? 1 : 0, "showFovCircle") != 0;
+        config.aimTarget = std::clamp(static_cast<std::int32_t>(ReadSharedSetting(
+            &g_sharedSettings->aimTarget, config.aimTarget, "aimTarget")), 0, 1);
+        config.aimOnFire = ReadSharedSetting(
+            &g_sharedSettings->aimOnFire, config.aimOnFire ? 1 : 0, "aimOnFire") != 0;
         g_visible.store(config.internalVisible, std::memory_order_release);
 
         if (!g_process.handle) {
@@ -1467,6 +1933,8 @@ void InternalWorker() {
                         g_process.gameWindow);
                     g_clientBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.clientBase), std::memory_order_release);
                     g_engineBaseDiagnostic.store(static_cast<std::uint32_t>(g_process.engineBase), std::memory_order_release);
+                    InitializeSourceInterfaces();
+                    RefreshLocalPlayer();
                     nextScan = std::chrono::steady_clock::time_point{};
                     g_lastError.store(0, std::memory_order_release);
                 } else {
@@ -1480,6 +1948,38 @@ void InternalWorker() {
             continue;
         }
 
+        if (now >= g_nextLocalPlayerUpdate) {
+            if (!g_gameInterfacesReady.load(std::memory_order_acquire)) InitializeSourceInterfaces();
+            if (g_gameInterfacesReady.load(std::memory_order_acquire) &&
+                (g_localPlayer.load(std::memory_order_acquire) == 0 || now >= g_nextLocalPlayerUpdate))
+                RefreshLocalPlayer();
+            g_nextLocalPlayerUpdate = now + std::chrono::milliseconds(250);
+        }
+        UpdateInternalBhop(config);
+
+        if (now >= nextDeviceCallbackLog) {
+            const auto presentCount = g_presentCalls.load(std::memory_order_acquire);
+            const auto endSceneCount = g_endSceneCalls.load(std::memory_order_acquire);
+            if (presentCount != 0 || endSceneCount != 0) {
+                if (!deviceCallbackObserved) {
+                    deviceCallbackObserved = true;
+                    synergylog::Write(g_module, L"SynergyInternal.log",
+                        "game D3D callbacks observed present_calls=%lu endscene_calls=%lu device_vtable=%p markers_drawn=%lu",
+                        static_cast<unsigned long>(presentCount), static_cast<unsigned long>(endSceneCount),
+                        reinterpret_cast<void*>(g_deviceVtable.load(std::memory_order_acquire)),
+                        static_cast<unsigned long>(g_markersDrawn.load(std::memory_order_acquire)));
+                }
+            } else {
+                synergylog::Write(g_module, L"SynergyInternal.log",
+                    "no game Present/PresentEx/EndScene callbacks observed hooked_present=%u hooked_presentex=%u hooked_endscene=%u probe_device_vtable=%p; game device may use a different wrapper vtable",
+                    g_hookedPresent.load(std::memory_order_acquire) ? 1u : 0u,
+                    g_hookedPresentEx.load(std::memory_order_acquire) ? 1u : 0u,
+                    g_hookedEndScene.load(std::memory_order_acquire) ? 1u : 0u,
+                    reinterpret_cast<void*>(g_deviceVtable.load(std::memory_order_acquire)));
+            }
+            nextDeviceCallbackLog = now + std::chrono::seconds(5);
+        }
+
         if (now >= nextScan) {
             g_scanComplete.store(false, std::memory_order_release);
             ScanStats freshStats{};
@@ -1490,11 +1990,15 @@ void InternalWorker() {
                 static std::int32_t previousClasses = -1;
                 static std::int32_t previousHealth = -1;
                 static std::int32_t previousArmor = -1;
+                g_playerFlagsOffset.store(static_cast<std::uintptr_t>(freshStats.playerFlagsOffset), std::memory_order_release);
+                g_playerViewOffsetZOffset.store(static_cast<std::uintptr_t>(freshStats.playerViewOffsetZOffset), std::memory_order_release);
                 if (freshStats.clientClasses != previousClasses ||
                     freshStats.netvarHealth != previousHealth || freshStats.netvarArmor != previousArmor) {
                     synergylog::Write(g_module, L"SynergyInternal.log",
-                        "ClientClass/RecvTable scan classes=%d health_netvars=%d armor_netvars=%d entities=%d slots=%d",
+                        "ClientClass/RecvTable scan classes=%d health_netvars=%d armor_netvars=%d m_fFlags=0x%llX view_offset_z=0x%llX entities=%d slots=%d",
                         freshStats.clientClasses, freshStats.netvarHealth, freshStats.netvarArmor,
+                        static_cast<unsigned long long>(freshStats.playerFlagsOffset),
+                        static_cast<unsigned long long>(freshStats.playerViewOffsetZOffset),
                         freshStats.validEntities, freshStats.slotsRead);
                     previousClasses = freshStats.clientClasses;
                     previousHealth = freshStats.netvarHealth;
@@ -1554,11 +2058,16 @@ void InternalWorker() {
         if (matrixValid && g_process.gameWindow && IsWindow(g_process.gameWindow)) {
             RECT client{};
             if (GetClientRect(g_process.gameWindow, &client)) {
+                frame->width = client.right - client.left;
+                frame->height = client.bottom - client.top;
+                frame->showFovCircle = config.showFovCircle;
+                frame->fovRadius = CalculateFovRadius(frame->width, frame->height, config.aimFov);
                 const auto activeCache = g_cachedEntities.load(std::memory_order_acquire);
                 if (activeCache && !activeCache->empty()) {
                     ScanStats liveStats = scanStats;
                     const auto snapshots = ReadCachedNpcSnapshots(g_process, config, *activeCache, liveStats);
                     g_entityCount.store(static_cast<std::uint32_t>(liveStats.validEntities), std::memory_order_release);
+                    UpdateInternalAim(config, snapshots);
                     frame->markers = ProjectNpcMarkers(snapshots, matrix,
                         client.right - client.left, client.bottom - client.top, config.maxDistance);
                 } else {
@@ -1569,6 +2078,10 @@ void InternalWorker() {
             }
         } else if (matrixValid && !g_process.gameWindow) {
             g_lastError.store(31, std::memory_order_release);
+        }
+        if (!config.showFovCircle) {
+            frame->showFovCircle = false;
+            frame->fovRadius = 0.0f;
         }
 
         g_frame.store(std::move(frame), std::memory_order_release);

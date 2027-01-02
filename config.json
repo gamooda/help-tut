@@ -67,5 +67,11 @@
   "box_style": 1,
   "hotkey": 119,
   "internal_visible": true,
-  "render_mode": 0
+  "render_mode": 0,
+  "auto_bhop": false,
+  "aimbot_enabled": false,
+  "aim_fov": 12,
+  "show_fov_circle": false,
+  "aim_target": 0,
+  "aim_on_fire": true
 }

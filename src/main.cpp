@@ -37,6 +37,12 @@ constexpr int ID_DISTANCE_VALUE = 1011;
 constexpr int ID_RENDER_MODE = 1012;
 constexpr int ID_INJECT_INTERNAL = 1013;
 constexpr int ID_UNLOAD_INTERNAL = 1014;
+constexpr int ID_AUTO_BHOP = 1015;
+constexpr int ID_AIMBOT = 1016;
+constexpr int ID_SHOW_FOV = 1017;
+constexpr int ID_AIM_FOV = 1018;
+constexpr int ID_AIM_TARGET = 1019;
+constexpr int ID_AIM_ACTIVATION = 1020;
 constexpr int HOTKEY_ID = 2001;
 constexpr UINT WM_INJECT_FINISHED = WM_APP + 32;
 
@@ -54,6 +60,13 @@ HWND g_renderModeCombo = nullptr;
 HWND g_internalStatus = nullptr;
 HWND g_injectButton = nullptr;
 HWND g_unloadButton = nullptr;
+HWND g_autoBhopCheck = nullptr;
+HWND g_aimbotCheck = nullptr;
+HWND g_showFovCircleCheck = nullptr;
+HWND g_aimFovSlider = nullptr;
+HWND g_aimFovValue = nullptr;
+HWND g_aimTargetCombo = nullptr;
+HWND g_aimActivationCombo = nullptr;
 HWND g_overlayWindow = nullptr;
 HINSTANCE g_instance = nullptr;
 Config g_config;
@@ -73,6 +86,14 @@ std::atomic_bool g_workerPaused{false};
 std::atomic<float> g_maxDistance{5000.0f};
 std::atomic_bool g_showFriendlyNpc{false};
 std::atomic_int g_boxStyleSelection{1};
+std::atomic_bool g_autoBhop{false};
+std::atomic_bool g_aimbotEnabled{false};
+std::atomic_bool g_showFovCircle{false};
+std::atomic<float> g_aimFov{12.0f};
+std::atomic_int g_aimTarget{0};
+std::atomic_bool g_aimOnFire{true};
+std::chrono::steady_clock::time_point g_nextExternalJumpPulse{};
+std::chrono::steady_clock::time_point g_nextExternalAimMove{};
 std::atomic_int g_overlayWidth{0};
 std::atomic_int g_overlayHeight{0};
 std::thread g_worker;
@@ -167,9 +188,12 @@ RECT g_lastRenderBounds{};
 bool g_hasLastRenderBounds = false;
 bool g_lastRenderVisible = false;
 int g_lastRenderStyle = 1;
+bool g_lastRenderShowFov = false;
+float g_lastRenderFov = -1.0f;
 
 void UpdateInternalUi(bool pollModule);
 void UpdateOverlay();
+float CalculateFovRadius(int width, int height, float fov);
 
 std::wstring ExecutableDirectory() {
     std::wstring path(32768, L'\0');
@@ -226,6 +250,12 @@ void PublishInternalSettings() {
     InterlockedExchange(&g_internalSharedSettings->internalVisible,
         g_internalVisible ? 1 : 0);
     InterlockedExchange(&g_internalSharedSettings->hotkey, static_cast<LONG>(g_hotkey));
+    InterlockedExchange(&g_internalSharedSettings->autoBhop, g_autoBhop.load() ? 1 : 0);
+    InterlockedExchange(&g_internalSharedSettings->aimbotEnabled, g_aimbotEnabled.load() ? 1 : 0);
+    InterlockedExchange(&g_internalSharedSettings->aimFov, static_cast<LONG>(std::lround(g_aimFov.load())));
+    InterlockedExchange(&g_internalSharedSettings->showFovCircle, g_showFovCircle.load() ? 1 : 0);
+    InterlockedExchange(&g_internalSharedSettings->aimTarget, g_aimTarget.load());
+    InterlockedExchange(&g_internalSharedSettings->aimOnFire, g_aimOnFire.load() ? 1 : 0);
 }
 
 bool InitializeInternalSettings() {
@@ -262,12 +292,15 @@ void PublishSnapshot(std::vector<EntityMarker> markers, const ScanStats& stats) 
 
 void PublishRenderFrame(const RECT& bounds, bool visible) {
     const int style = static_cast<int>(SelectedBoxStyle());
+    const bool showFov = g_showFovCircle.load(std::memory_order_acquire);
+    const float aimFov = g_aimFov.load(std::memory_order_acquire);
+    const bool fovChanged = showFov != g_lastRenderShowFov || std::abs(aimFov - g_lastRenderFov) > 0.01f;
     const bool boundsChanged = !g_hasLastRenderBounds ||
         std::abs(bounds.left - g_lastRenderBounds.left) > 1 ||
         std::abs(bounds.top - g_lastRenderBounds.top) > 1 ||
         std::abs(bounds.right - g_lastRenderBounds.right) > 1 ||
         std::abs(bounds.bottom - g_lastRenderBounds.bottom) > 1;
-    if (!boundsChanged && visible == g_lastRenderVisible && style == g_lastRenderStyle) return;
+    if (!boundsChanged && visible == g_lastRenderVisible && style == g_lastRenderStyle && !fovChanged) return;
 
     g_renderVersion.fetch_add(1, std::memory_order_seq_cst);
     g_renderLeft.store(bounds.left, std::memory_order_seq_cst);
@@ -280,6 +313,8 @@ void PublishRenderFrame(const RECT& bounds, bool visible) {
     g_lastRenderBounds = bounds;
     g_lastRenderVisible = visible;
     g_lastRenderStyle = style;
+    g_lastRenderShowFov = showFov;
+    g_lastRenderFov = aimFov;
     g_hasLastRenderBounds = true;
 }
 
@@ -305,7 +340,11 @@ void OverlayRenderThread() {
                 (versionEnd != lastRenderVersion || snapshotVersion != lastSnapshotVersion)) {
                 const FrameSnapshot& snapshot = g_snapshotExchange.Consume();
                 const auto updateStart = std::chrono::steady_clock::now();
-                UpdateOverlayWindow(g_overlayWindow, bounds, snapshot.markers, visible, style);
+                const int width = bounds.right - bounds.left;
+                const int height = bounds.bottom - bounds.top;
+                const float fovRadius = CalculateFovRadius(width, height, g_aimFov.load(std::memory_order_acquire));
+                UpdateOverlayWindow(g_overlayWindow, bounds, snapshot.markers, visible, style,
+                    g_showFovCircle.load(std::memory_order_acquire), fovRadius);
                 const double updateMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - updateStart).count();
                 g_windowUpdateMs.store(updateMs, std::memory_order_release);
@@ -337,7 +376,9 @@ void SetOverlayStatus() {
     const wchar_t* box = g_boxStyleSelection.load() == 0 ? L"2D" : L"3D";
     const wchar_t* friendly = g_showFriendlyNpc.load() ? L"friendly ON" : L"friendly OFF";
     const wchar_t* key = g_hotkey == VK_INSERT ? L"Insert" : L"F8";
-    const std::wstring text = std::wstring(L"Mode: ") + mode + L" | " + state + L" | " + box + L" | " + friendly + L" | " + key;
+    const wchar_t* bhop = g_autoBhop.load() ? L"bhop ON" : L"bhop OFF";
+    const wchar_t* aim = g_aimbotEnabled.load() ? L"aim ON" : L"aim OFF";
+    const std::wstring text = std::wstring(L"Mode: ") + mode + L" | " + state + L" | " + box + L" | " + friendly + L" | " + bhop + L" | " + aim + L" | " + key;
     if (g_overlayStatus) SetWindowTextW(g_overlayStatus, text.c_str());
     if (g_mainWindow) SetWindowTextW(g_mainWindow, g_internalMode ?
         L"SynergyOverlay | Internal" : L"SynergyOverlay | External");
@@ -419,6 +460,77 @@ void UpdateDistanceFromControl(bool save) {
     UpdateDistanceValue();
     PublishInternalSettings();
     if (save || g_internalMode) SaveMaxDistance();
+}
+
+float CalculateFovRadius(int width, int height, float fov) {
+    if (width <= 0 || height <= 0 || fov <= 0.0f) return 0.0f;
+    if (fov >= 179.0f) return static_cast<float>(std::max(width, height));
+    const float radians = std::clamp(fov, 0.0f, 179.0f) * 0.00872664625997f;
+    return std::clamp(static_cast<float>(height) * 0.5f * std::tan(radians),
+        0.0f, static_cast<float>(std::max(width, height)));
+}
+
+void PulseExternalSpace() {
+    INPUT input[2]{};
+    input[0].type = INPUT_KEYBOARD;
+    input[0].ki.wVk = VK_SPACE;
+    input[0].ki.dwFlags = KEYEVENTF_KEYUP;
+    input[1].type = INPUT_KEYBOARD;
+    input[1].ki.wVk = VK_SPACE;
+    SendInput(2, input, sizeof(INPUT));
+}
+
+void UpdateExternalBhop() {
+    if (!g_autoBhop.load(std::memory_order_acquire) ||
+        (GetAsyncKeyState(VK_SPACE) & 0x8000) == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < g_nextExternalJumpPulse) return;
+    g_nextExternalJumpPulse = now + std::chrono::milliseconds(65);
+    PulseExternalSpace();
+}
+
+void UpdateExternalAim(const std::vector<EntityMarker>& markers, int width, int height) {
+    if (!g_aimbotEnabled.load(std::memory_order_acquire) ||
+        (g_aimOnFire.load(std::memory_order_acquire) &&
+            (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) ||
+        width <= 0 || height <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < g_nextExternalAimMove) return;
+    g_nextExternalAimMove = now + std::chrono::milliseconds(12);
+    const float radius = CalculateFovRadius(width, height, g_aimFov.load(std::memory_order_acquire));
+    if (radius <= 1.0f) return;
+    const float centerX = static_cast<float>(width) * 0.5f;
+    const float centerY = static_cast<float>(height) * 0.5f;
+    float bestDistance = radius * radius;
+    float bestX = centerX;
+    float bestY = centerY;
+    bool found = false;
+    for (const auto& marker : markers) {
+        if (marker.friendly) continue;
+        const float markerHeight = static_cast<float>(marker.bounds.bottom - marker.bounds.top);
+        const float targetX = static_cast<float>(marker.bounds.left + marker.bounds.right) * 0.5f;
+        const float targetY = static_cast<float>(marker.bounds.top) +
+            (g_aimTarget.load(std::memory_order_acquire) == 0 ? markerHeight * 0.18f : markerHeight * 0.48f);
+        const float dx = targetX - centerX;
+        const float dy = targetY - centerY;
+        const float distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestX = targetX;
+            bestY = targetY;
+            found = true;
+        }
+    }
+    if (!found) return;
+    const LONG moveX = static_cast<LONG>(std::clamp((bestX - centerX) * 0.22f, -48.0f, 48.0f));
+    const LONG moveY = static_cast<LONG>(std::clamp((bestY - centerY) * 0.22f, -48.0f, 48.0f));
+    if (moveX == 0 && moveY == 0) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = moveX;
+    input.mi.dy = moveY;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &input, sizeof(input));
 }
 
 void FullScanWorker() {
@@ -505,6 +617,7 @@ void OverlayWorker() {
         }
 
         const auto tickStart = clock::now();
+        UpdateExternalBhop();
         float matrix[16]{};
         MatrixDiagnostics matrixDiagnostics{};
         const auto matrixStart = clock::now();
@@ -530,6 +643,7 @@ void OverlayWorker() {
 
                 const auto projectionStart = clock::now();
                 markers = ProjectNpcMarkers(snapshots, matrix, width, height, g_maxDistance.load());
+                UpdateExternalAim(markers, width, height);
                 const auto projectionEnd = clock::now();
                 projectionMs = std::chrono::duration<double, std::milli>(projectionEnd - projectionStart).count();
                 ++markerTicks;
@@ -774,8 +888,23 @@ void UpdateInternalUi(bool pollModule) {
                     static_cast<unsigned long>(diagnostics.viewCountOffset),
                     static_cast<unsigned long>(diagnostics.viewArrayPointerOffset),
                     static_cast<unsigned long>(diagnostics.viewSingleMatrixOffset));
+                wchar_t hookDetails[320]{};
+                swprintf_s(hookDetails,
+                    L"\nhooked_present=%lu hooked_endscene=%lu hooked_presentex=%lu device_vtable=0x%08lX\npresent_calls=%lu endscene_calls=%lu markers_drawn=%lu\nm_fFlags=0x%08lX view_offset_z=0x%08lX local_player=%lu entity_list=0x%08lX",
+                    static_cast<unsigned long>(diagnostics.hookedPresent),
+                    static_cast<unsigned long>(diagnostics.hookedEndScene),
+                    static_cast<unsigned long>(diagnostics.hookedPresentEx),
+                    static_cast<unsigned long>(diagnostics.deviceVtable),
+                    static_cast<unsigned long>(diagnostics.presentCalls),
+                    static_cast<unsigned long>(diagnostics.endSceneCalls),
+                    static_cast<unsigned long>(diagnostics.markersDrawn),
+                    static_cast<unsigned long>(diagnostics.playerFlagsOffset),
+                    static_cast<unsigned long>(diagnostics.playerViewOffsetZOffset),
+                    static_cast<unsigned long>(diagnostics.localPlayerIndex),
+                    static_cast<unsigned long>(diagnostics.entityList));
                 status += L"\n";
                 status += details;
+                status += hookDetails;
             } else {
                 status += L"\nInternal diagnostics are not available";
             }
@@ -978,7 +1107,8 @@ void UpdateOverlay() {
     g_overlayHeight.store(height);
 
     const ScanStats stats = g_latestStats.load(std::memory_order_acquire);
-    const bool show = g_overlayVisible && stats.matrixValid && stats.projectedEntities > 0;
+    const bool show = g_overlayVisible && stats.matrixValid &&
+        (stats.projectedEntities > 0 || g_showFovCircle.load(std::memory_order_acquire));
     if (show && !g_overlayWindow) {
         if (!CreateOverlayWindow(g_instance, g_overlayWindow)) {
             SetWindowTextW(g_offsetStatus, L"Unable to create the transparent game overlay");
@@ -995,10 +1125,10 @@ void UpdateOverlay() {
 
 void CreateControls(HWND window) {
     CreateWindowExW(0, L"STATIC", L"Synergy NPC Overlay", WS_CHILD | WS_VISIBLE, 22, 18, 460, 30, window, nullptr, g_instance, nullptr);
-    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 640, 24, window, nullptr, g_instance, nullptr);
-    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 640, 24, window, nullptr, g_instance, nullptr);
-    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Mode: External", WS_CHILD | WS_VISIBLE, 24, 110, 640, 24, window, nullptr, g_instance, nullptr);
-    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 640, 66, window, nullptr, g_instance, nullptr);
+    g_gameStatus = CreateWindowExW(0, L"STATIC", L"Searching for Synergy...", WS_CHILD | WS_VISIBLE, 24, 58, 820, 24, window, nullptr, g_instance, nullptr);
+    g_offsetStatus = CreateWindowExW(0, L"STATIC", L"Waiting for Synergy process and game DLLs", WS_CHILD | WS_VISIBLE, 24, 84, 820, 24, window, nullptr, g_instance, nullptr);
+    g_overlayStatus = CreateWindowExW(0, L"STATIC", L"Mode: External", WS_CHILD | WS_VISIBLE, 24, 110, 820, 24, window, nullptr, g_instance, nullptr);
+    g_scanStatus = CreateWindowExW(0, L"STATIC", L"NPC scan: waiting for a game view", WS_CHILD | WS_VISIBLE, 24, 138, 820, 66, window, nullptr, g_instance, nullptr);
 
     CreateWindowExW(0, L"STATIC", L"Render mode:", WS_CHILD | WS_VISIBLE, 24, 220, 110, 24, window, nullptr, g_instance, nullptr);
     g_renderModeCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
@@ -1012,41 +1142,79 @@ void CreateControls(HWND window) {
     g_unloadButton = CreateWindowExW(0, L"BUTTON", L"Unload Internal", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         464, 214, 140, 30, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_UNLOAD_INTERNAL)), g_instance, nullptr);
     g_internalStatus = CreateWindowExW(0, L"STATIC", L"Game: not detected | Internal module: not loaded",
-        WS_CHILD | WS_VISIBLE, 24, 248, 690, 100, window, nullptr, g_instance, nullptr);
+        WS_CHILD | WS_VISIBLE, 24, 248, 810, 128, window, nullptr, g_instance, nullptr);
 
-    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 352, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Toggle hotkey:", WS_CHILD | WS_VISIBLE, 24, 386, 110, 24, window, nullptr, g_instance, nullptr);
     g_hotkeyCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 346, 120, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
+        140, 380, 120, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_HOTKEY)), g_instance, nullptr);
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"F8"));
     SendMessageW(g_hotkeyCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Insert"));
     SendMessageW(g_hotkeyCombo, CB_SETCURSEL, g_hotkey == VK_INSERT ? 1 : 0, 0);
 
     g_friendlyCheck = CreateWindowExW(0, L"BUTTON", L"Show friendly / neutral NPCs", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        312, 348, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
+        312, 382, 290, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FRIENDLY)), g_instance, nullptr);
     SendMessageW(g_friendlyCheck, BM_SETCHECK, g_showFriendlyNpc.load() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    CreateWindowExW(0, L"STATIC", L"Max distance:", WS_CHILD | WS_VISIBLE, 24, 400, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Max distance:", WS_CHILD | WS_VISIBLE, 24, 432, 110, 24, window, nullptr, g_instance, nullptr);
     g_distanceSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
-        140, 390, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_SLIDER)), g_instance, nullptr);
+        140, 422, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_SLIDER)), g_instance, nullptr);
     SendMessageW(g_distanceSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 200));
     SendMessageW(g_distanceSlider, TBM_SETTICFREQ, 10, 0);
     SendMessageW(g_distanceSlider, TBM_SETPOS, TRUE,
         static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(g_maxDistance.load() / 100.0f)), 0, 200)));
     g_distanceValue = CreateWindowExW(0, L"STATIC", L"5000 units", WS_CHILD | WS_VISIBLE | SS_RIGHT,
-        510, 396, 110, 24, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_VALUE)), g_instance, nullptr);
+        510, 428, 110, 24, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DISTANCE_VALUE)), g_instance, nullptr);
     UpdateDistanceValue();
 
-    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 450, 110, 24, window, nullptr, g_instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Box style:", WS_CHILD | WS_VISIBLE, 24, 482, 110, 24, window, nullptr, g_instance, nullptr);
     g_boxStyleCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        140, 444, 160, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
+        140, 476, 160, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BOX_STYLE)), g_instance, nullptr);
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2D box"));
     SendMessageW(g_boxStyleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3D box"));
     SendMessageW(g_boxStyleCombo, CB_SETCURSEL, g_boxStyleSelection.load(), 0);
 
-    CreateWindowExW(0, L"STATIC", L"F8 / Insert toggles visibility in the selected mode. 0 distance = unlimited.",
-        WS_CHILD | WS_VISIBLE, 24, 490, 630, 24, window, nullptr, g_instance, nullptr);
+    g_autoBhopCheck = CreateWindowExW(0, L"BUTTON", L"Auto Bhop (Space)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        24, 526, 230, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AUTO_BHOP)), g_instance, nullptr);
+    SendMessageW(g_autoBhopCheck, BM_SETCHECK, g_autoBhop.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    g_aimbotCheck = CreateWindowExW(0, L"BUTTON", L"Aimbot", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        24, 556, 180, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AIMBOT)), g_instance, nullptr);
+    SendMessageW(g_aimbotCheck, BM_SETCHECK, g_aimbotEnabled.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    g_showFovCircleCheck = CreateWindowExW(0, L"BUTTON", L"Show FOV circle", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        250, 556, 210, 26, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SHOW_FOV)), g_instance, nullptr);
+    SendMessageW(g_showFovCircleCheck, BM_SETCHECK, g_showFovCircle.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    CreateWindowExW(0, L"STATIC", L"Aim FOV:", WS_CHILD | WS_VISIBLE, 24, 590, 110, 24, window, nullptr, g_instance, nullptr);
+    g_aimFovSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
+        140, 582, 360, 36, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AIM_FOV)), g_instance, nullptr);
+    SendMessageW(g_aimFovSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 180));
+    SendMessageW(g_aimFovSlider, TBM_SETTICFREQ, 15, 0);
+    SendMessageW(g_aimFovSlider, TBM_SETPOS, TRUE,
+        static_cast<LPARAM>(std::clamp(static_cast<int>(std::lround(g_aimFov.load())), 0, 180)));
+    g_aimFovValue = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        510, 588, 110, 24, window, nullptr, g_instance, nullptr);
+    const std::wstring aimFovText = std::to_wstring(static_cast<int>(std::lround(g_aimFov.load()))) + L"°";
+    SetWindowTextW(g_aimFovValue, aimFovText.c_str());
+
+    CreateWindowExW(0, L"STATIC", L"Target:", WS_CHILD | WS_VISIBLE, 24, 636, 90, 24, window, nullptr, g_instance, nullptr);
+    g_aimTargetCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        140, 630, 170, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AIM_TARGET)), g_instance, nullptr);
+    SendMessageW(g_aimTargetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Head (bounds estimate)"));
+    SendMessageW(g_aimTargetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Chest"));
+    SendMessageW(g_aimTargetCombo, CB_SETCURSEL, g_aimTarget.load(), 0);
+
+    CreateWindowExW(0, L"STATIC", L"Activation:", WS_CHILD | WS_VISIBLE, 350, 636, 90, 24, window, nullptr, g_instance, nullptr);
+    g_aimActivationCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        440, 630, 180, 100, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AIM_ACTIVATION)), g_instance, nullptr);
+    SendMessageW(g_aimActivationCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hold left mouse"));
+    SendMessageW(g_aimActivationCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Always"));
+    SendMessageW(g_aimActivationCombo, CB_SETCURSEL, g_aimOnFire.load() ? 0 : 1, 0);
+
+    CreateWindowExW(0, L"STATIC", L"External aim uses screen movement; Internal aim uses Source view-angle interface. Intended for local/co-op PvE.",
+        WS_CHILD | WS_VISIBLE, 24, 680, 800, 32, window, nullptr, g_instance, nullptr);
     CreateWindowExW(0, L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        635, 536, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
+        760, 744, 85, 32, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EXIT)), g_instance, nullptr);
 
     UpdateInternalUi(false);
     SetOverlayStatus();
@@ -1100,12 +1268,63 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
             PublishInternalSettings();
             SetOverlayStatus();
         }
+        if (identifier == ID_AUTO_BHOP && HIWORD(wParam) == BN_CLICKED) {
+            const bool enabled = SendMessageW(g_autoBhopCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_autoBhop.store(enabled);
+            g_config.autoBhop = enabled;
+            SaveConfigValue("auto_bhop", enabled ? "true" : "false");
+            PublishInternalSettings();
+            SetOverlayStatus();
+        }
+        if (identifier == ID_AIMBOT && HIWORD(wParam) == BN_CLICKED) {
+            const bool enabled = SendMessageW(g_aimbotCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_aimbotEnabled.store(enabled);
+            g_config.aimbotEnabled = enabled;
+            SaveConfigValue("aimbot_enabled", enabled ? "true" : "false");
+            PublishInternalSettings();
+            SetOverlayStatus();
+        }
+        if (identifier == ID_SHOW_FOV && HIWORD(wParam) == BN_CLICKED) {
+            const bool enabled = SendMessageW(g_showFovCircleCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_showFovCircle.store(enabled);
+            g_config.showFovCircle = enabled;
+            SaveConfigValue("show_fov_circle", enabled ? "true" : "false");
+            PublishInternalSettings();
+        }
+        if (identifier == ID_AIM_TARGET && HIWORD(wParam) == CBN_SELCHANGE) {
+            const int target = std::clamp(static_cast<int>(SendMessageW(g_aimTargetCombo, CB_GETCURSEL, 0, 0)), 0, 1);
+            g_aimTarget.store(target);
+            g_config.aimTarget = target;
+            SaveConfigValue("aim_target", std::to_string(target));
+            PublishInternalSettings();
+        }
+        if (identifier == ID_AIM_ACTIVATION && HIWORD(wParam) == CBN_SELCHANGE) {
+            const bool onFire = SendMessageW(g_aimActivationCombo, CB_GETCURSEL, 0, 0) == 0;
+            g_aimOnFire.store(onFire);
+            g_config.aimOnFire = onFire;
+            SaveConfigValue("aim_on_fire", onFire ? "true" : "false");
+            PublishInternalSettings();
+        }
         return 0;
     }
 
     if (message == WM_HSCROLL && reinterpret_cast<HWND>(lParam) == g_distanceSlider) {
         const int code = LOWORD(wParam);
         UpdateDistanceFromControl(code == TB_ENDTRACK || code == TB_THUMBPOSITION);
+        return 0;
+    }
+    if (message == WM_HSCROLL && reinterpret_cast<HWND>(lParam) == g_aimFovSlider) {
+        const int value = std::clamp(static_cast<int>(SendMessageW(g_aimFovSlider, TBM_GETPOS, 0, 0)), 0, 180);
+        g_aimFov.store(static_cast<float>(value));
+        g_config.aimFov = static_cast<float>(value);
+        if (g_aimFovValue) {
+            const std::wstring text = std::to_wstring(value) + L"°";
+            SetWindowTextW(g_aimFovValue, text.c_str());
+        }
+        PublishInternalSettings();
+        const int code = LOWORD(wParam);
+        if (code == TB_ENDTRACK || code == TB_THUMBPOSITION || g_internalMode)
+            SaveConfigValue("aim_fov", std::to_string(value));
         return 0;
     }
 
@@ -1145,7 +1364,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
-        "SynergyOverlay 0.3.4 starting injector_bits=%u",
+        "SynergyOverlay 0.3.6 starting injector_bits=%u",
         static_cast<unsigned int>(sizeof(void*) * 8));
     timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
@@ -1154,6 +1373,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_maxDistance.store(std::clamp(g_config.maxDistance, 0.0f, 20000.0f));
     g_showFriendlyNpc.store(g_config.showFriendlyNpc);
     g_boxStyleSelection.store(std::clamp(g_config.boxStyle, 0, 1));
+    g_autoBhop.store(g_config.autoBhop);
+    g_aimbotEnabled.store(g_config.aimbotEnabled);
+    g_showFovCircle.store(g_config.showFovCircle);
+    g_aimFov.store(std::clamp(g_config.aimFov, 0.0f, 180.0f));
+    g_aimTarget.store(std::clamp(g_config.aimTarget, 0, 1));
+    g_aimOnFire.store(g_config.aimOnFire);
     g_hotkey = g_config.hotkey == VK_INSERT ? VK_INSERT : VK_F8;
     g_internalMode = g_config.renderMode == 1;
     g_internalVisible = g_config.internalVisible;
@@ -1174,7 +1399,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     g_mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"SynergyOverlay",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 740, 600, nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 880, 830, nullptr, nullptr, instance, nullptr);
     if (!g_mainWindow) return 1;
 
     SetOverlayStatus();

@@ -5,6 +5,7 @@
 #include <sstream>
 #include <string>
 #include <cctype>
+#include <algorithm>
 
 namespace {
 std::string ReadValue(const std::string& json, const std::string& key) {
@@ -120,6 +121,14 @@ bool LoadConfig(const std::wstring& path, Config& config) {
     config.boxStyle = static_cast<std::int32_t>(Number(ReadValue(json, "box_style"), config.boxStyle));
     config.hotkey = static_cast<std::int32_t>(Number(ReadValue(json, "hotkey"), config.hotkey));
     config.renderMode = static_cast<std::int32_t>(Number(ReadValue(json, "render_mode"), config.renderMode));
+    config.autoBhop = ReadValue(json, "auto_bhop") == "true";
+    config.aimbotEnabled = ReadValue(json, "aimbot_enabled") == "true";
+    config.aimFov = std::clamp(FloatNumber(ReadValue(json, "aim_fov"), config.aimFov), 0.0f, 180.0f);
+    const auto showFovValue = ReadValue(json, "show_fov_circle");
+    if (!showFovValue.empty()) config.showFovCircle = showFovValue == "true";
+    config.aimTarget = static_cast<std::int32_t>(std::clamp<std::uint64_t>(
+        Number(ReadValue(json, "aim_target"), static_cast<std::uint64_t>(config.aimTarget)), 0, 1));
+    config.aimOnFire = ReadValue(json, "aim_on_fire") != "false";
     return true;
 }
 

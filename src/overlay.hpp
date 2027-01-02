@@ -11,4 +11,4 @@ enum class BoxStyle {
 };
 
 bool CreateOverlayWindow(HINSTANCE instance, HWND& window);
-void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<EntityMarker>& markers, bool visible, BoxStyle style);
+void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<EntityMarker>& markers, bool visible, BoxStyle style, bool showFovCircle, float fovRadius);
