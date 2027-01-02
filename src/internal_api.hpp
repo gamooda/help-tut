@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <cwchar>
 
 struct InternalDiagnostics {
     std::uint32_t presentCalls = 0;
@@ -28,6 +29,23 @@ struct InternalDiagnostics {
     std::uint32_t viewSingleMatrixOffset = 0;
 };
 
+constexpr std::uint32_t kDiagnosticsMagic = 0x33444F53;
+constexpr std::uint32_t kDiagnosticsVersion = 1;
+
+struct InternalDiagnosticsSharedBlock {
+    std::uint32_t magic = 0;
+    std::uint32_t version = 0;
+    std::uint32_t size = 0;
+    volatile LONG sequence = 0;
+    volatile LONG activeBuffer = 0;
+    InternalDiagnostics buffers[3]{};
+};
+
+inline void BuildInternalDiagnosticsMappingName(DWORD processId, wchar_t* output, size_t capacity) {
+    if (!output || capacity == 0) return;
+    swprintf_s(output, capacity, L"Local\\SynergyOverlay033.Diagnostics.%lu", processId);
+}
+
 struct InternalSharedSettings {
     volatile LONG maxDistance = 5000;
     volatile LONG showFriendly = 0;
@@ -36,4 +54,4 @@ struct InternalSharedSettings {
     volatile LONG hotkey = VK_F8;
 };
 
-constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay032.Settings";
+constexpr wchar_t kInternalSettingsMappingName[] = L"Local\\SynergyOverlay033.Settings";

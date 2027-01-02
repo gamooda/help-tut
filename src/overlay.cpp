@@ -1,4 +1,5 @@
 #include "overlay.hpp"
+#include "logging.hpp"
 
 #include <windows.h>
 #include <unknwn.h>
@@ -7,6 +8,8 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <atomic>
+#include <chrono>
 
 namespace {
 ULONG_PTR g_gdiplusToken = 0;
@@ -17,6 +20,21 @@ void* g_surfaceBits = nullptr;
 int g_surfaceWidth = 0;
 int g_surfaceHeight = 0;
 bool g_windowVisible = false;
+
+void LogOverlayStage(const char* operation, double durationMs) {
+    static std::atomic<ULONGLONG> lastDraw{0};
+    static std::atomic<ULONGLONG> lastWindow{0};
+    static std::atomic<ULONGLONG> lastSurface{0};
+    std::atomic<ULONGLONG>* gate = &lastWindow;
+    if (std::strcmp(operation, "draw") == 0) gate = &lastDraw;
+    else if (std::strcmp(operation, "dib_surface") == 0) gate = &lastSurface;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG previous = gate->load(std::memory_order_relaxed);
+    if (now - previous < 250 ||
+        !gate->compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "SPIKE operation=%s duration_ms=%.3f", operation, durationMs);
+}
 
 bool EnsureSurface(int width, int height) {
     if (width <= 0 || height <= 0) return false;
@@ -29,6 +47,7 @@ bool EnsureSurface(int width, int height) {
     g_surfaceWidth = 0;
     g_surfaceHeight = 0;
 
+    const auto surfaceStart = std::chrono::steady_clock::now();
     if (!g_surfaceDc) {
         g_surfaceDc = CreateCompatibleDC(nullptr);
         if (!g_surfaceDc) return false;
@@ -48,6 +67,12 @@ bool EnsureSurface(int width, int height) {
     g_previousBitmap = SelectObject(g_surfaceDc, g_surfaceBitmap);
     g_surfaceWidth = width;
     g_surfaceHeight = height;
+    const double surfaceMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - surfaceStart).count();
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "DIB surface allocated width=%d height=%d bytes=%llu", width, height,
+        static_cast<unsigned long long>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4));
+    if (surfaceMs > 2.0) LogOverlayStage("dib_surface", surfaceMs);
     return true;
 }
 
@@ -198,8 +223,13 @@ void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<Enti
     }
 
     if (!EnsureSurface(width, height)) return;
+    const auto drawStart = std::chrono::steady_clock::now();
     RenderMarkers(markers, style, width, height);
+    const double drawMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - drawStart).count();
+    if (drawMs > 2.0) LogOverlayStage("draw", drawMs);
 
+    const auto windowStart = std::chrono::steady_clock::now();
     POINT destination{bounds.left, bounds.top};
     POINT source{0, 0};
     SIZE size{width, height};
@@ -210,6 +240,9 @@ void UpdateOverlayWindow(HWND window, const RECT& bounds, const std::vector<Enti
     const BOOL updated = UpdateLayeredWindow(window, screenDc, &destination, &size,
         g_surfaceDc, &source, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screenDc);
+    const double windowMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - windowStart).count();
+    if (windowMs > 2.0) LogOverlayStage("window_update", windowMs);
 
     if (updated) {
         if (!g_windowVisible) {

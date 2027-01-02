@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "SynergyOverlay 0.3.2 requires Win32/x86. Configure with cmake -A Win32.")
+    message(FATAL_ERROR "SynergyOverlay 0.3.3 requires Win32/x86. Configure with cmake -A Win32.")
 endif()
 
 add_library(SynergyShared STATIC

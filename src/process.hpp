@@ -67,6 +67,8 @@ struct ScanStats {
     std::int32_t teamMatches = 0;
     std::int32_t lifeStatePassed = 0;
     std::int32_t bboxPassed = 0;
+    std::int32_t boundsReused = 0;
+    std::int32_t boundsRejected = 0;
     std::int32_t hostileMatches = 0;
     std::int32_t friendlyMatches = 0;
     std::int32_t validEntities = 0;
@@ -84,6 +86,9 @@ struct ScanStats {
     double frameTimeMs = 0.0;
     double maxTickMs = 0.0;
     double scanDurationMs = 0.0;
+    double scanEntityListMs = 0.0;
+    double scanMetadataMs = 0.0;
+    double scanClassificationMs = 0.0;
     double matrixDurationMs = 0.0;
     double npcReadDurationMs = 0.0;
     double windowUpdateMs = 0.0;

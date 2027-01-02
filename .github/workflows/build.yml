@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-v0.3.2-${{ github.ref }}
+  group: ${{ github.workflow }}-v0.3.3-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -173,7 +173,7 @@ jobs:
             }
           }
           $exports = Get-PeExportNames "build/Release/SynergyInternal.dll"
-          foreach ($symbol in @("SynergyInternalStart", "SynergyInternalStop", "SynergyInternalReady", "SynergyInternalGetDiagnostics")) {
+          foreach ($symbol in @("SynergyInternalStart", "SynergyInternalStop", "SynergyInternalReady")) {
             if ($exports -notcontains $symbol) { throw "Missing Internal export: $symbol" }
           }
           $sources = Get-ChildItem "src" -Filter "*.cpp" -Recurse
@@ -215,7 +215,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish SynergyOverlay 0.3.2
+      - name: Publish SynergyOverlay 0.3.3
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
@@ -224,15 +224,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $releases = gh release list --repo $env:GITHUB_REPOSITORY --json tagName --jq '.[].tagName'
           if ($LASTEXITCODE -ne 0) { throw "Unable to list releases" }
-          if ($releases -contains "v0.3.2") {
-            gh release upload v0.3.2 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
+          if ($releases -contains "v0.3.3") {
+            gh release upload v0.3.3 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create v0.3.2 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.2" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
+            gh release create v0.3.3 synergy_overlay.zip build/Release/SynergyOverlay.exe build/Release/SynergyInternal.dll --repo $env:GITHUB_REPOSITORY --title "SynergyOverlay 0.3.3" --target $env:GITHUB_SHA --latest --notes "Win32/x86. Internal hooks Direct3D9 and Direct3D9Ex factories/devices, reports Present/EndScene and matrix diagnostics, and attaches using the in-process x86 reader. External full scans are isolated from the render tick and only complete caches are published. No console commands or sv_cheats changes. Local/co-op PvE only; not for PvP, Deathmatch, Teamplay or anti-cheat servers."
           }
           if ($LASTEXITCODE -ne 0) { throw "Release publish failed" }
 
       - name: Publish tagged GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.2'
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.3.3'
         uses: softprops/action-gh-release@v2
         with:
           name: SynergyOverlay ${{ github.ref_name }}
@@ -242,7 +242,7 @@ jobs:
             build/Release/SynergyInternal.dll
           generate_release_notes: false
           body: |
-            SynergyOverlay 0.3.2 Win32/x86.
+            SynergyOverlay 0.3.3 Win32/x86.
             One x86 executable provides External and Internal modes. The x86 D3D9/D3D9Ex module is shipped beside it.
             Intended only for local/co-op PvE Synergy. Not for PvP, Deathmatch, Teamplay or anti-cheat servers. No stealth, anti-cheat bypass, kernel drivers or network functionality.
           make_latest: true

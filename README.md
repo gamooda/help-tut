@@ -1,4 +1,4 @@
-# SynergyOverlay 0.3.2
+# SynergyOverlay 0.3.3
 
 SynergyOverlay is a Win32/x86 application for local/co-op Synergy PvE. One `SynergyOverlay.exe` contains the menu, external read-only process reader and explicit LoadLibrary loader. `SynergyInternal.dll` is an optional x86 rendering module shipped beside the executable.
 
@@ -19,19 +19,19 @@ External reads 32-bit Synergy memory with `ReadProcessMemory` and draws through 
 
 The 4 ms live worker reads the camera matrix and current NPC origin/bounds/netvars in the same tick. Full entity-list, ClientClass and RecvTable scans run on a separate worker. A new immutable NPC cache is published only after a complete successful scan; incomplete scans leave the prior cache intact. A temporary failed origin/bounds read skips that NPC for the frame rather than creating a large/default box.
 
-The target live tick is 4 ms (250 Hz); UI/window tracking is 8 ms (125 Hz target). The menu shows matrix ticks/sec, marker ticks/sec, matrix age, draw age, frame time, maximum tick, skipped frames, full-scan time and window update time. Operations exceeding 2 ms are recorded in `synergy_overlay.log` beside the executable. The live reader is not synchronized to the game's Present call, so actual frame alignment can still vary with game/DWM scheduling.
+The target live tick is 4 ms (250 Hz); UI/window tracking is 8 ms (125 Hz target). The menu shows matrix ticks/sec, marker ticks/sec, matrix age, draw age, frame time, maximum tick, skipped frames, full-scan time and window update time. Operations exceeding 2 ms are recorded in `SynergyOverlay.log` beside the executable. The full scan runs at the lowest worker priority, yields between chunks and publishes only a completed immutable cache. The live reader reuses the last valid bounds briefly when a transient bounds read fails; implausible bounds are rejected and an NPC is skipped when no recent valid bounds exist. Full-scan list, ClientClass/RecvTable, classification, cache-swap, draw and window-update stages are logged separately. The live reader is not synchronized to the game's Present call, so actual frame alignment can still vary with game/DWM scheduling.
 
 ## Internal
 
 Internal mode uses the same EXE to load `SynergyInternal.dll` into the Synergy PID through an explicit `OpenProcess` + `VirtualAllocEx` + `WriteProcessMemory` + `CreateRemoteThread(LoadLibraryW)` sequence. There are no console commands, server cvar writes, `sv_cheats` changes, kernel drivers or anti-cheat bypasses.
 
-The x86 DLL supports the Direct3D9 and Direct3D9Ex factory/device paths. It patches imported `Direct3DCreate9` / `Direct3DCreate9Ex` entries when present, hooks the factory's `CreateDevice` / `CreateDeviceEx` vtable slots, and hooks device `EndScene`, `Present` / `PresentEx`, `Reset` / `ResetEx`. The renderer saves/restores a D3D state block and checks device cooperative state before drawing. Internal memory scanning attaches to the current 32-bit process directly, resolves `client.dll` and `engine.dll` bases in-process, and uses the same entity classification, netvars, projection and distance filter as External.
+The x86 DLL supports the Direct3D9 and Direct3D9Ex factory/device paths. It patches imported `Direct3DCreate9` / `Direct3DCreate9Ex` entries across loaded modules, hooks the factory's `CreateDevice` / `CreateDeviceEx` vtable slots, and hooks device `EndScene`, `Present` / `PresentEx`, `Reset` / `ResetEx`. Vtable validation checks readable table memory and executable method pointers; it does not require a compatibility-layer vtable to reside inside `d3d9.dll`. The renderer saves/restores a D3D state block and checks device cooperative state before drawing. Internal memory scanning attaches to the current 32-bit process directly, resolves `client.dll` and `engine.dll` bases in-process, and uses the same entity classification, netvars, projection and distance filter as External.
 
 Use Internal by selecting **Internal** and pressing **Inject Internal**. Use **Unload Internal** to request hook restoration and unload. If any hook slot cannot be restored or callbacks do not quiesce, the module is deliberately left loaded rather than freed while still executing.
 
 The Internal panel reports `Present`, `EndScene`, device creation, D3D9Ex detection, Reset, hook state, view-matrix validity/address/RVA, entity count, scan state, last error and the configured view-root signature/offsets. `loaded` does not by itself mean the game's rendering callbacks are being intercepted: verify that Present or EndScene counters increase while Synergy renders. If they remain zero, the panel shows whether the hooks were installed and the relevant last error.
 
-Internal settings are passed through a shared memory mapping. The DLL reads `config.json` once at startup for offsets; it does not poll the file. Max distance, friendly NPCs, box style and visibility are synchronized live from the menu.
+Internal settings are passed through a shared memory mapping. Diagnostics use a separate named shared-memory block with a magic value, version and size header plus a triple-buffered seqlock. The diagnostics block is created by the injector and remains mapped for the complete Inject–Unload lifetime. It is never the temporary remote DLL-path buffer, and neither `InternalWorker` nor a rendering callback writes to a caller-supplied diagnostics pointer. Max distance, friendly NPCs, box style and visibility are synchronized live from the menu.
 
 ## Common settings
 
@@ -61,12 +61,12 @@ External rendering and memory reading pause while the game is minimized or anoth
 
 Log files are created automatically after the application or DLL starts. They do not need to be included in the ZIP.
 
-- \`SynergyOverlay.log\` is written beside \`SynergyOverlay.exe\`. It records menu startup, process detection, DLL injection stages, API results, remote-thread IDs, exit codes and timeouts.
-- \`SynergyInternal.log\` is written beside \`SynergyInternal.dll\`. It records DLL startup, loaded module bases and sizes, configuration offsets, ClientClass/RecvTable scan results, hook addresses and protection changes, the first ten rendering callbacks, matrix state changes and unload.
-- \`SynergyInternal_crash.log\` is created for an unhandled exception. It contains the exception code/name, fault address, module/base/RVA, x86 registers and the last 50 lines from \`SynergyInternal.log\`.
+- `SynergyOverlay.log` is written beside `SynergyOverlay.exe`. It records menu startup, process detection, DLL injection stages, API results, remote-thread IDs, exit codes and timeouts.
+- `SynergyInternal.log` is written beside `SynergyInternal.dll`. It records DLL startup, loaded module bases and sizes, configuration offsets, ClientClass/RecvTable scan results, hook addresses and protection changes, the first ten rendering callbacks, matrix state changes and unload.
+- `SynergyInternal_crash.log` is created for an unhandled exception. It contains the exception code/name, fault address, module/base/RVA, x86 registers and the last 50 lines from `SynergyInternal.log`.
 
-If writing beside the executable or DLL is denied, the log writer falls back to \`%TEMP%\`. After a game crash, send all three logs. If the crash log was not created, send the two regular logs anyway.
+If writing beside the executable or DLL is denied, the log writer falls back to `%TEMP%`. After a game crash, send all three logs. If the crash log was not created, send the two regular logs anyway.
 
-The injection runs on a worker thread so the menu remains responsive. Each remote-thread wait has an eight-second timeout. If the remote \`LoadLibraryW\` thread times out, the path allocation is intentionally retained in the target process to avoid freeing memory while the loader may still be reading it.
+The injection runs on a worker thread so the menu remains responsive. Each remote-thread wait has an eight-second timeout. The remote DLL-path allocation is separate from diagnostics and is retained in the target process until Unload after the loader is confirmed finished. If the remote `LoadLibraryW` thread times out, that allocation is never freed while the loader may still be reading it; it remains until the target process exits.
 
-The DLL entry point only stores its module handle and disables thread notifications. Initialization starts through the exported \`SynergyInternalStart\` function after \`LoadLibraryW\` returns. The startup path no longer creates a temporary D3D device. Actual device callbacks are only reported after the game's D3D9 device calls the intercepted factory.
+The DLL entry point only stores its module handle and disables thread notifications. Initialization starts through the exported `SynergyInternalStart` function after `LoadLibraryW` returns. The startup path no longer creates a temporary D3D device. Actual device callbacks are only reported after the game's D3D9 device calls the intercepted factory.

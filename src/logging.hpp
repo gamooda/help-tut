@@ -150,6 +150,7 @@ inline void WriteCrash(HMODULE owner, const char* details) {
 
     DWORD written = 0;
     WriteFile(file, message, static_cast<DWORD>(length), &written, nullptr);
+    FlushFileBuffers(file);
     CopyLastLines(owner, L"SynergyInternal.log", file, 50);
     FlushFileBuffers(file);
     CloseHandle(file);

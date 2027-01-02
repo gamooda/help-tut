@@ -8,4 +8,4 @@ bool IsInternalLoaded(DWORD processId);
 bool InjectInternal(DWORD processId, const std::wstring& dllPath);
 bool UnloadInternal(DWORD processId, const std::wstring& dllPath);
 
-bool GetInternalDiagnostics(DWORD processId, const std::wstring& dllPath, InternalDiagnostics& diagnostics);
+bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics);

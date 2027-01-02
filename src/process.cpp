@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <cctype>
+#include <chrono>
+#include <thread>
 
 namespace {
 struct Vec3 {
@@ -823,6 +825,7 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
     bool showFriendly, ScanStats& stats) {
     std::vector<CachedNpc> cached;
     stats = {};
+    const auto scanStart = std::chrono::steady_clock::now();
 
     if (!state.handle || !state.layoutValidated || state.clientBase == 0) return cached;
 
@@ -871,18 +874,23 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
                 ++stats.slotsRead;
             }
         }
+        std::this_thread::yield();
     }
 
     stats.entityListRead = stats.slotsRead == static_cast<std::int32_t>(entryCount);
     stats.scanComplete = stats.entityListRead;
+    stats.scanEntityListMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - scanStart).count();
     static DWORD metadataProcessId = 0;
     static std::uintptr_t metadataClientBase = 0;
     static std::uint32_t metadataClientSize = 0;
     static std::unordered_map<std::string, ClientClassInfo> cachedClassMetadata;
     static std::int32_t cachedNetvarHealth = 0;
     static std::int32_t cachedNetvarArmor = 0;
+    static bool cachedMetadataReady = false;
+    const auto metadataStart = std::chrono::steady_clock::now();
     if (metadataProcessId != state.processId || metadataClientBase != state.clientBase ||
-        metadataClientSize != state.clientSize || cachedClassMetadata.empty()) {
+        metadataClientSize != state.clientSize || !cachedMetadataReady) {
         ScanStats metadataStats{};
         cachedClassMetadata = ReadClientClassMetadata(state.handle, state, config, metadataStats);
         metadataProcessId = state.processId;
@@ -890,13 +898,18 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         metadataClientSize = state.clientSize;
         cachedNetvarHealth = metadataStats.netvarHealth;
         cachedNetvarArmor = metadataStats.netvarArmor;
+        cachedMetadataReady = true;
     }
+    stats.scanMetadataMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - metadataStart).count();
+    const auto classificationStart = std::chrono::steady_clock::now();
     stats.clientClasses = static_cast<std::int32_t>(cachedClassMetadata.size());
     stats.netvarHealth = cachedNetvarHealth;
     stats.netvarArmor = cachedNetvarArmor;
     const auto& classMetadata = cachedClassMetadata;
 
     for (std::size_t index = 0; index < entryCount; ++index) {
+        if ((index & 63u) == 0) std::this_thread::yield();
         if (!slotRead[index]) continue;
 
         const auto entity = static_cast<std::uintptr_t>(entityPointers[index]);
@@ -982,6 +995,10 @@ std::vector<CachedNpc> ScanNpcEntities(const ProcessState& state, const Config& 
         cached.push_back(std::move(entry));
     }
 
+    stats.scanClassificationMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - classificationStart).count();
+    stats.scanDurationMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - scanStart).count();
     return cached;
 }
 
@@ -997,8 +1014,32 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
     stats.healthReadCount = 0;
     stats.healthSampleSet = false;
     stats.healthHasValue = false;
+    stats.boundsReused = 0;
+    stats.boundsRejected = 0;
 
     if (!state.handle) return entities;
+
+    struct LastValidBounds {
+        DWORD processId = 0;
+        std::uintptr_t clientBase = 0;
+        std::uint64_t vtableRva = 0;
+        Vec3 mins{};
+        Vec3 maxs{};
+        std::chrono::steady_clock::time_point updated{};
+    };
+    static std::unordered_map<std::uintptr_t, LastValidBounds> lastValidBounds;
+    static auto lastBoundsCleanup = std::chrono::steady_clock::now();
+    const auto snapshotNow = std::chrono::steady_clock::now();
+
+    if (snapshotNow - lastBoundsCleanup > std::chrono::seconds(2)) {
+        for (auto iterator = lastValidBounds.begin(); iterator != lastValidBounds.end();) {
+            if (snapshotNow - iterator->second.updated > std::chrono::seconds(2))
+                iterator = lastValidBounds.erase(iterator);
+            else
+                ++iterator;
+        }
+        lastBoundsCleanup = snapshotNow;
+    }
 
     for (const auto& entry : cached) {
         std::uint32_t currentVtable = 0;
@@ -1017,15 +1058,41 @@ std::vector<WorldNpc> ReadCachedNpcSnapshots(const ProcessState& state, const Co
         Vec3 mins{};
         Vec3 maxs{};
         if (!ReadValue(state.handle, entry.identity + config.originOffset, origin)) continue;
-        if (!ReadValue(state.handle, entry.identity + config.collisionMinsOffset, mins)) continue;
-        if (!ReadValue(state.handle, entry.identity + config.collisionMaxsOffset, maxs)) continue;
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+            std::abs(origin.x) > 1000000.0f || std::abs(origin.y) > 1000000.0f ||
+            std::abs(origin.z) > 1000000.0f) continue;
 
-        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) continue;
-        if (!std::isfinite(mins.x) || !std::isfinite(mins.y) || !std::isfinite(mins.z)) continue;
-        if (!std::isfinite(maxs.x) || !std::isfinite(maxs.y) || !std::isfinite(maxs.z)) continue;
-        if (mins.x >= maxs.x || mins.y >= maxs.y || mins.z >= maxs.z) continue;
-        const float height = maxs.z - mins.z;
-        if (height < 0.25f || height > 2000.0f) continue;
+        const bool minsRead = ReadValue(state.handle, entry.identity + config.collisionMinsOffset, mins);
+        const bool maxsRead = ReadValue(state.handle, entry.identity + config.collisionMaxsOffset, maxs);
+        const auto plausibleBounds = [](const Vec3& low, const Vec3& high) {
+            if (!std::isfinite(low.x) || !std::isfinite(low.y) || !std::isfinite(low.z) ||
+                !std::isfinite(high.x) || !std::isfinite(high.y) || !std::isfinite(high.z)) return false;
+            if (std::abs(low.x) > 512.0f || std::abs(low.y) > 512.0f || std::abs(low.z) > 512.0f ||
+                std::abs(high.x) > 512.0f || std::abs(high.y) > 512.0f || std::abs(high.z) > 512.0f) return false;
+            if (low.x >= high.x || low.y >= high.y || low.z >= high.z) return false;
+            const float width = high.x - low.x;
+            const float depth = high.y - low.y;
+            const float height = high.z - low.z;
+            return width >= 0.05f && width <= 512.0f &&
+                depth >= 0.05f && depth <= 512.0f &&
+                height >= 0.25f && height <= 512.0f;
+        };
+
+        bool boundsValid = minsRead && maxsRead && plausibleBounds(mins, maxs);
+        if (boundsValid) {
+            lastValidBounds[entry.identity] = {state.processId, state.clientBase, entry.vtableRva, mins, maxs, snapshotNow};
+        } else {
+            ++stats.boundsRejected;
+            const auto previous = lastValidBounds.find(entry.identity);
+            if (previous == lastValidBounds.end() ||
+                previous->second.processId != state.processId ||
+                previous->second.clientBase != state.clientBase ||
+                previous->second.vtableRva != entry.vtableRva ||
+                snapshotNow - previous->second.updated > std::chrono::milliseconds(120)) continue;
+            mins = previous->second.mins;
+            maxs = previous->second.maxs;
+            ++stats.boundsReused;
+        }
         ++stats.bboxPassed;
 
         WorldNpc npc;

@@ -5,10 +5,159 @@
 #include <vector>
 #include <cwchar>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include "internal_api.hpp"
 #include "logging.hpp"
 
 namespace {
+std::mutex g_diagnosticsMutex;
+HANDLE g_diagnosticsMapping = nullptr;
+InternalDiagnosticsSharedBlock* g_diagnosticsView = nullptr;
+DWORD g_diagnosticsProcessId = 0;
+std::wstring g_diagnosticsName;
+std::mutex g_remotePathMutex;
+LPVOID g_remoteDllPath = nullptr;
+DWORD g_remoteDllPathProcessId = 0;
+SIZE_T g_remoteDllPathSize = 0;
+bool g_remoteDllPathLoaderFinished = false;
+
+void RetainRemoteDllPath(DWORD processId, LPVOID address, SIZE_T size, bool loaderFinished) {
+    std::lock_guard<std::mutex> lock(g_remotePathMutex);
+    if (g_remoteDllPath && g_remoteDllPathProcessId != processId) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Previous retained DLL path allocation abandoned pid=%lu address=%p size=%llu",
+            g_remoteDllPathProcessId, g_remoteDllPath,
+            static_cast<unsigned long long>(g_remoteDllPathSize));
+    }
+    g_remoteDllPath = address;
+    g_remoteDllPathProcessId = processId;
+    g_remoteDllPathSize = size;
+    g_remoteDllPathLoaderFinished = loaderFinished;
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "DLL path allocation retained until Unload owner=injector pid=%lu address=%p size=%llu loader_finished=%u",
+        processId, address, static_cast<unsigned long long>(size), loaderFinished ? 1u : 0u);
+}
+
+void MarkRemoteDllPathLoaderFinished(DWORD processId) {
+    std::lock_guard<std::mutex> lock(g_remotePathMutex);
+    if (g_remoteDllPath && g_remoteDllPathProcessId == processId)
+        g_remoteDllPathLoaderFinished = true;
+}
+
+bool RemoteDllPathPending(DWORD processId) {
+    std::lock_guard<std::mutex> lock(g_remotePathMutex);
+    return g_remoteDllPath && g_remoteDllPathProcessId == processId &&
+        !g_remoteDllPathLoaderFinished;
+}
+
+void ReleaseRemoteDllPath(HANDLE process, DWORD processId) {
+    std::lock_guard<std::mutex> lock(g_remotePathMutex);
+    if (!g_remoteDllPath || g_remoteDllPathProcessId != processId) return;
+    if (!g_remoteDllPathLoaderFinished) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "DLL path allocation release skipped pid=%lu address=%p: LoadLibraryW thread did not complete",
+            processId, g_remoteDllPath);
+        return;
+    }
+    const LPVOID address = g_remoteDllPath;
+    const SIZE_T size = g_remoteDllPathSize;
+    const BOOL released = process && VirtualFreeEx(process, address, 0, MEM_RELEASE);
+    const DWORD error = released ? ERROR_SUCCESS : GetLastError();
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "DLL path allocation release owner=injector pid=%lu address=%p size=%llu result=%u error=%lu",
+        processId, address, static_cast<unsigned long long>(size), released ? 1u : 0u, error);
+    if (released) {
+        g_remoteDllPath = nullptr;
+        g_remoteDllPathProcessId = 0;
+        g_remoteDllPathSize = 0;
+        g_remoteDllPathLoaderFinished = false;
+    }
+}
+
+void CloseDiagnosticsMappingLocked() {
+    if (g_diagnosticsView) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics mapping released owner=injector address=%p size=%llu pid=%lu",
+            g_diagnosticsView, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)),
+            g_diagnosticsProcessId);
+        UnmapViewOfFile(g_diagnosticsView);
+        g_diagnosticsView = nullptr;
+    }
+    if (g_diagnosticsMapping) {
+        CloseHandle(g_diagnosticsMapping);
+        g_diagnosticsMapping = nullptr;
+    }
+    g_diagnosticsProcessId = 0;
+    g_diagnosticsName.clear();
+}
+
+bool EnsureDiagnosticsMapping(DWORD processId) {
+    std::lock_guard<std::mutex> lock(g_diagnosticsMutex);
+    if (g_diagnosticsView && g_diagnosticsProcessId == processId) return true;
+    CloseDiagnosticsMappingLocked();
+
+    wchar_t name[128]{};
+    BuildInternalDiagnosticsMappingName(processId, name, _countof(name));
+    SetLastError(ERROR_SUCCESS);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+        static_cast<DWORD>(sizeof(InternalDiagnosticsSharedBlock)), name);
+    const DWORD createError = GetLastError();
+    if (!mapping) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics CreateFileMapping failed name=%ls size=%llu error=%lu",
+            name, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)), createError);
+        return false;
+    }
+
+    auto* view = static_cast<InternalDiagnosticsSharedBlock*>(
+        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(InternalDiagnosticsSharedBlock)));
+    if (!view) {
+        const DWORD error = GetLastError();
+        CloseHandle(mapping);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics MapViewOfFile failed name=%ls size=%llu error=%lu",
+            name, static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)), error);
+        return false;
+    }
+
+    const bool existed = createError == ERROR_ALREADY_EXISTS;
+    if (!existed) {
+        std::memset(view, 0, sizeof(*view));
+        view->magic = kDiagnosticsMagic;
+        view->version = kDiagnosticsVersion;
+        view->size = static_cast<std::uint32_t>(sizeof(InternalDiagnosticsSharedBlock));
+        MemoryBarrier();
+    } else if (view->magic != kDiagnosticsMagic || view->version != kDiagnosticsVersion ||
+        view->size < sizeof(InternalDiagnosticsSharedBlock)) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics mapping rejected name=%ls address=%p size=%lu magic=0x%08lX version=%lu expected_size=%llu",
+            name, view, view->size, view->magic, view->version,
+            static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)));
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        return false;
+    }
+
+    g_diagnosticsMapping = mapping;
+    g_diagnosticsView = view;
+    g_diagnosticsProcessId = processId;
+    g_diagnosticsName = name;
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "Diagnostics mapping ready name=%ls address=%p size=%llu owner=injector pid=%lu existing=%u",
+        g_diagnosticsName.c_str(), g_diagnosticsView,
+        static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)),
+        processId, existed ? 1u : 0u);
+    return true;
+}
+
+void CloseDiagnosticsMapping(DWORD processId) {
+    std::lock_guard<std::mutex> lock(g_diagnosticsMutex);
+    if (g_diagnosticsView && (processId == 0 || processId == g_diagnosticsProcessId)) {
+        CloseDiagnosticsMappingLocked();
+    }
+}
+
 struct RemoteModule {
     std::wstring name;
     std::uintptr_t base = 0;
@@ -171,6 +320,7 @@ bool Inject(DWORD processId, const std::wstring& dllPath) {
         return false;
     }
 
+    EnsureDiagnosticsMapping(processId);
     const std::uintptr_t existing = FindModule(processId, L"SynergyInternal.dll");
     if (existing) {
         synergylog::Write(nullptr, L"SynergyOverlay.log",
@@ -196,10 +346,20 @@ bool Inject(DWORD processId, const std::wstring& dllPath) {
         FreeLibrary(localDll);
         CloseHandle(process);
         const bool success = completed && startResult == 1;
+        if (!success) synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Internal start on existing module failed; diagnostics mapping retained for retry");
         synergylog::Write(nullptr, L"SynergyOverlay.log",
             "Inject result existing_module=%u started=%u code=%lu",
             existing ? 1u : 0u, success ? 1u : 0u, startResult);
         return success;
+    }
+
+    if (RemoteDllPathPending(processId)) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Inject rejected: previous LoadLibraryW thread is still pending pid=%lu path_buffer=%p",
+            processId, g_remoteDllPath);
+        CloseHandle(process);
+        return false;
     }
 
     const SIZE_T pathBytes = (absolutePath.size() + 1) * sizeof(wchar_t);
@@ -233,19 +393,27 @@ bool Inject(DWORD processId, const std::wstring& dllPath) {
     DWORD loadedModule = 0;
     const bool loadFinished = remoteLoadLibrary &&
         RunRemoteThread(process, "LoadLibraryW", remoteLoadLibrary, remotePath, 8000, &loadedModule);
-    if (loadFinished) {
-        VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+    const bool loaded = loadFinished && loadedModule != 0;
+    if (loaded) {
+        RetainRemoteDllPath(processId, remotePath, pathBytes, true);
+    } else if (loadFinished) {
+        const BOOL released = VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Failed LoadLibraryW path allocation released address=%p size=%llu result=%u error=%lu",
+            remotePath, static_cast<unsigned long long>(pathBytes), released ? 1u : 0u,
+            released ? 0ul : GetLastError());
     } else {
         synergylog::Write(nullptr, L"SynergyOverlay.log",
-            "LoadLibraryW wait timed out or failed; remote path allocation retained at=%p",
-            remotePath);
+            "LoadLibraryW wait timed out; remote path allocation retained at=%p size=%llu",
+            remotePath, static_cast<unsigned long long>(pathBytes));
+        RetainRemoteDllPath(processId, remotePath, pathBytes, false);
     }
-    const bool loaded = loadFinished && loadedModule != 0;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
         "LoadLibraryW result=%u module=0x%08lX timeout_ms=8000",
         loaded ? 1u : 0u, loadedModule);
     if (!loaded) {
         CloseHandle(process);
+        if (loadFinished) CloseDiagnosticsMapping(processId);
         synergylog::Write(nullptr, L"SynergyOverlay.log", "Inject result=failed stage=LoadLibraryW");
         return false;
     }
@@ -271,6 +439,7 @@ bool Inject(DWORD processId, const std::wstring& dllPath) {
     DWORD startResult = 0;
     const bool startFinished = remoteStart &&
         RunRemoteThread(process, "SynergyInternalStart", remoteStart, nullptr, 8000, &startResult);
+    if (startFinished) MarkRemoteDllPathLoaderFinished(processId);
     FreeLibrary(localDll);
     CloseHandle(process);
     const bool success = startFinished && startResult == 1;
@@ -295,8 +464,17 @@ bool Unload(DWORD processId, const std::wstring& dllPath) {
 
     const std::uintptr_t remoteDll = FindModule(processId, L"SynergyInternal.dll");
     if (!remoteDll) {
+        if (RemoteDllPathPending(processId)) {
+            CloseHandle(process);
+            synergylog::Write(nullptr, L"SynergyOverlay.log",
+                "Unload deferred: LoadLibraryW thread is still pending; diagnostics mapping and remote path allocation retained");
+            return false;
+        }
+        ReleaseRemoteDllPath(process, processId);
         CloseHandle(process);
-        synergylog::Write(nullptr, L"SynergyOverlay.log", "Unload: module is not loaded");
+        CloseDiagnosticsMapping(processId);
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Unload: module is not loaded; retained buffers released");
         return true;
     }
 
@@ -322,8 +500,10 @@ bool Unload(DWORD processId, const std::wstring& dllPath) {
     const bool freeFinished = stopped && stopResult == 1 && remoteFreeLibrary &&
         RunRemoteThread(process, "FreeLibrary", remoteFreeLibrary,
             reinterpret_cast<LPVOID>(remoteDll), 8000, &freeResult);
-    CloseHandle(process);
     const bool success = freeFinished && freeResult != 0;
+    if (success) ReleaseRemoteDllPath(process, processId);
+    CloseHandle(process);
+    if (success) CloseDiagnosticsMapping(processId);
     synergylog::Write(nullptr, L"SynergyOverlay.log",
         "Unload result=%u stop_code=%lu FreeLibrary_code=%lu",
         success ? 1u : 0u, stopResult, freeResult);
@@ -353,49 +533,38 @@ bool UnloadInternal(DWORD processId, const std::wstring& dllPath) {
     }
 }
 
-bool GetInternalDiagnostics(DWORD processId, const std::wstring& dllPath, InternalDiagnostics& diagnostics) {
+bool GetInternalDiagnostics(DWORD processId, InternalDiagnostics& diagnostics) {
     diagnostics = {};
-    HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-        PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, processId);
-    if (!process) return false;
+    std::lock_guard<std::mutex> lock(g_diagnosticsMutex);
+    if (!g_diagnosticsView || g_diagnosticsProcessId != processId) return false;
 
-    const std::uintptr_t remoteDll = FindModule(processId, L"SynergyInternal.dll");
-    if (!remoteDll) {
-        CloseHandle(process);
+    InternalDiagnosticsSharedBlock* block = g_diagnosticsView;
+    if (block->magic != kDiagnosticsMagic || block->version != kDiagnosticsVersion ||
+        block->size < sizeof(InternalDiagnosticsSharedBlock)) {
+        synergylog::Write(nullptr, L"SynergyOverlay.log",
+            "Diagnostics read rejected address=%p size=%lu magic=0x%08lX version=%lu expected_size=%llu",
+            block, block->size, block->magic, block->version,
+            static_cast<unsigned long long>(sizeof(InternalDiagnosticsSharedBlock)));
         return false;
     }
 
-    HMODULE localDll = LoadLibraryExW(dllPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-    if (!localDll) {
-        CloseHandle(process);
-        return false;
-    }
-
-    FARPROC function = GetProcAddress(localDll, "SynergyInternalGetDiagnostics");
-    const std::uintptr_t remoteFunction = function ?
-        remoteDll + reinterpret_cast<std::uintptr_t>(function) -
-            reinterpret_cast<std::uintptr_t>(localDll) : 0;
-    LPVOID remoteBuffer = VirtualAllocEx(process, nullptr, sizeof(InternalDiagnostics),
-        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-
-    bool success = false;
-    if (remoteFunction && remoteBuffer) {
-        DWORD result = 0;
-        const bool completed = RunRemoteThread(process, "GetDiagnostics",
-            remoteFunction, remoteBuffer, 2500, &result, false);
-        if (completed && result == 1) {
-            SIZE_T bytesRead = 0;
-            success = ReadProcessMemory(process, remoteBuffer, &diagnostics,
-                sizeof(diagnostics), &bytesRead) && bytesRead == sizeof(diagnostics);
-        } else if (!completed) {
-            synergylog::Write(nullptr, L"SynergyOverlay.log",
-                "GetDiagnostics thread timed out; remote buffer retained at=%p", remoteBuffer);
-            remoteBuffer = nullptr;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const LONG sequenceBefore = InterlockedCompareExchange(&block->sequence, 0, 0);
+        if ((sequenceBefore & 1) != 0) continue;
+        const LONG active = InterlockedCompareExchange(&block->activeBuffer, 0, 0);
+        if (active < 0 || active >= 3) return false;
+        InternalDiagnostics snapshot{};
+        std::memcpy(&snapshot, &block->buffers[active], sizeof(snapshot));
+        MemoryBarrier();
+        const LONG sequenceAfter = InterlockedCompareExchange(&block->sequence, 0, 0);
+        if (sequenceBefore == sequenceAfter && (sequenceAfter & 1) == 0) {
+            diagnostics = snapshot;
+            return true;
         }
     }
-
-    if (remoteBuffer) VirtualFreeEx(process, remoteBuffer, 0, MEM_RELEASE);
-    FreeLibrary(localDll);
-    CloseHandle(process);
-    return success;
+    synergylog::Write(nullptr, L"SynergyOverlay.log",
+        "Diagnostics seqlock read retries exhausted address=%p size=%llu sequence=%ld",
+        block, static_cast<unsigned long long>(sizeof(*block)),
+        InterlockedCompareExchange(&block->sequence, 0, 0));
+    return false;
 }

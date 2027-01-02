@@ -78,7 +78,30 @@ std::atomic_int g_overlayHeight{0};
 std::thread g_worker;
 std::atomic_bool g_scanWorkerStop{true};
 std::thread g_scanWorker;
-std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> g_cachedEntities;
+class NpcCacheExchange {
+    std::atomic<std::shared_ptr<const std::vector<CachedNpc>>> snapshot_{};
+    std::atomic<std::uint64_t> sequence_{0};
+
+public:
+    void Publish(std::shared_ptr<const std::vector<CachedNpc>> next) {
+        sequence_.fetch_add(1, std::memory_order_acq_rel);
+        snapshot_.store(std::move(next), std::memory_order_release);
+        sequence_.fetch_add(1, std::memory_order_release);
+    }
+
+    std::shared_ptr<const std::vector<CachedNpc>> Read() const {
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const auto before = sequence_.load(std::memory_order_acquire);
+            if ((before & 1) != 0) continue;
+            auto snapshot = snapshot_.load(std::memory_order_acquire);
+            const auto after = sequence_.load(std::memory_order_acquire);
+            if (before == after && (after & 1) == 0) return snapshot;
+        }
+        return snapshot_.load(std::memory_order_acquire);
+    }
+};
+
+NpcCacheExchange g_cachedEntities;
 std::atomic<ScanStats> g_fullScanStats{ScanStats{}};
 std::atomic<double> g_windowUpdateMs{0.0};
 struct FrameSnapshot {
@@ -155,20 +178,42 @@ std::wstring ExecutableDirectory() {
     return std::filesystem::path(path).parent_path().wstring();
 }
 
-void WriteSpikeLog(const wchar_t* operation, double elapsedMs) {
-    static std::atomic<ULONGLONG> lastWrite{0};
-    const ULONGLONG now = GetTickCount64();
-    ULONGLONG previous = lastWrite.load(std::memory_order_relaxed);
-    if (now - previous < 250 || !lastWrite.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
-
+void WriteSpikeLog(const wchar_t* operation, double elapsedMs, const wchar_t* stage = L"n/a") {
+    static std::atomic<ULONGLONG> lastFullScan{0};
+    static std::atomic<ULONGLONG> lastScanList{0};
+    static std::atomic<ULONGLONG> lastScanMetadata{0};
+    static std::atomic<ULONGLONG> lastScanClassification{0};
+    static std::atomic<ULONGLONG> lastSwap{0};
+    static std::atomic<ULONGLONG> lastDraw{0};
+    static std::atomic<ULONGLONG> lastWindow{0};
+    static std::atomic<ULONGLONG> lastTick{0};
+    std::atomic<ULONGLONG>* gate = &lastTick;
     const char* name = "unknown";
-    if (wcscmp(operation, L"window_update") == 0) name = "window_update";
-    else if (wcscmp(operation, L"full_scan") == 0) name = "full_scan";
-    else if (wcscmp(operation, L"matrix_read") == 0) name = "matrix_read";
+    if (wcscmp(operation, L"full_scan") == 0) {
+        name = "full_scan";
+        gate = &lastFullScan;
+        if (wcscmp(stage, L"entity_list_read") == 0) gate = &lastScanList;
+        else if (wcscmp(stage, L"clientclass_recvtable") == 0) gate = &lastScanMetadata;
+        else if (wcscmp(stage, L"entity_classification") == 0) gate = &lastScanClassification;
+    } else if (wcscmp(operation, L"cache_swap") == 0) {
+        name = "cache_swap";
+        gate = &lastSwap;
+    } else if (wcscmp(operation, L"draw") == 0) {
+        name = "draw";
+        gate = &lastDraw;
+    } else if (wcscmp(operation, L"window_update") == 0) {
+        name = "window_update";
+        gate = &lastWindow;
+    } else if (wcscmp(operation, L"matrix_read") == 0) name = "matrix_read";
     else if (wcscmp(operation, L"npc_read") == 0) name = "npc_read";
     else if (wcscmp(operation, L"projection") == 0) name = "projection";
+
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG previous = gate->load(std::memory_order_relaxed);
+    if (now - previous < 250 ||
+        !gate->compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
-        "SPIKE operation=%s duration_ms=%.3f", name, elapsedMs);
+        "SPIKE operation=%s stage=%ls duration_ms=%.3f", name, stage, elapsedMs);
 }
 void PublishInternalSettings() {
     if (!g_internalSharedSettings) return;
@@ -264,7 +309,7 @@ void OverlayRenderThread() {
                 const double updateMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - updateStart).count();
                 g_windowUpdateMs.store(updateMs, std::memory_order_release);
-                if (updateMs > 2.0) WriteSpikeLog(L"window_update", updateMs);
+                
                 lastRenderVersion = versionEnd;
                 lastSnapshotVersion = snapshotVersion;
             }
@@ -308,9 +353,9 @@ void SetScanStatus(const ScanStats& stats) {
         swprintf_s(text, L"NPC scan: entity list unreadable | index %d", stats.highestIndex);
     } else {
         swprintf_s(text,
-            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | frame %.2f ms | HP off 0x%llX | value %d | hasHealth %d\nMax tick %.2f ms | skipped %llu | scan %.2f | matrix %.2f | NPC %.2f | window %.2f ms | spike %d",
+            L"Slots %d | pointers %d | vtables %d | classes %d | teams %d | life %d | bbox %d | reused %d | rejected %d\nHostile %d | friendly %d | valid %d | boxes %d | ClientClass %d | HP netvars %d | ARM netvars %d\nMatrix %.0f Hz | markers %.0f Hz | matrix age %.2f ms | draw age %.2f ms | frame %.2f ms | HP off 0x%llX | value %d | hasHealth %d\nMax tick %.2f ms | skipped %llu | scan %.2f | matrix %.2f | NPC %.2f | window %.2f ms | spike %d",
             stats.slotsRead, stats.nonNullPointers, stats.moduleVtables, stats.classMatches,
-            stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.hostileMatches,
+            stats.teamMatches, stats.lifeStatePassed, stats.bboxPassed, stats.boundsReused, stats.boundsRejected, stats.hostileMatches,
             stats.friendlyMatches, stats.validEntities, stats.projectedEntities,
             stats.clientClasses, stats.netvarHealth, stats.netvarArmor,
             stats.matrixTicksPerSecond, stats.markerTicksPerSecond, stats.matrixAgeMs,
@@ -378,7 +423,7 @@ void UpdateDistanceFromControl(bool save) {
 
 void FullScanWorker() {
     using clock = std::chrono::steady_clock;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     auto nextScan = clock::now();
 
     while (!g_scanWorkerStop.load(std::memory_order_acquire)) {
@@ -397,13 +442,22 @@ void FullScanWorker() {
 
         if (freshStats.scanComplete) {
             auto nextCache = std::make_shared<const std::vector<CachedNpc>>(std::move(freshEntities));
-            g_cachedEntities.store(std::move(nextCache), std::memory_order_release);
+            const auto swapStart = clock::now();
+            g_cachedEntities.Publish(std::move(nextCache));
+            const double swapMs = std::chrono::duration<double, std::milli>(clock::now() - swapStart).count();
+            if (swapMs > 2.0) WriteSpikeLog(L"cache_swap", swapMs, L"atomic_immutable_snapshot_publish");
             g_fullScanStats.store(freshStats, std::memory_order_release);
-        } else if (!g_cachedEntities.load(std::memory_order_acquire)) {
+        } else if (!g_cachedEntities.Read()) {
             g_fullScanStats.store(freshStats, std::memory_order_release);
         }
 
-        if (scanMs > 2.0) WriteSpikeLog(L"full_scan", scanMs);
+        if (scanMs > 2.0) WriteSpikeLog(L"full_scan", scanMs, L"complete_scan");
+        if (freshStats.scanEntityListMs > 2.0)
+            WriteSpikeLog(L"full_scan", freshStats.scanEntityListMs, L"entity_list_read");
+        if (freshStats.scanMetadataMs > 2.0)
+            WriteSpikeLog(L"full_scan", freshStats.scanMetadataMs, L"clientclass_recvtable");
+        if (freshStats.scanClassificationMs > 2.0)
+            WriteSpikeLog(L"full_scan", freshStats.scanClassificationMs, L"entity_classification");
 
         nextScan += std::chrono::milliseconds(500);
         if (nextScan <= scanEnd) nextScan = scanEnd + std::chrono::milliseconds(500);
@@ -455,7 +509,7 @@ void OverlayWorker() {
         const double matrixMs = std::chrono::duration<double, std::milli>(matrixEnd - matrixStart).count();
         if (matrixValid) ++matrixTicks;
 
-        const auto cached = g_cachedEntities.load(std::memory_order_acquire);
+        const auto cached = g_cachedEntities.Read();
         ScanStats scanStats = g_fullScanStats.load(std::memory_order_acquire);
         std::vector<EntityMarker> markers;
         double npcReadMs = 0.0;
@@ -543,7 +597,7 @@ void StartWorker() {
     if (g_overlayRunning || !g_process.handle) return;
 
     PublishSnapshot({}, ScanStats{});
-    g_cachedEntities.store(std::make_shared<const std::vector<CachedNpc>>(), std::memory_order_release);
+    g_cachedEntities.Publish(std::make_shared<const std::vector<CachedNpc>>());
     g_fullScanStats.store(ScanStats{}, std::memory_order_release);
 
     g_overlayRunning = true;
@@ -564,7 +618,7 @@ void StopWorker() {
     g_overlayRunning = false;
 
     PublishSnapshot({}, ScanStats{});
-    g_cachedEntities.store(std::make_shared<const std::vector<CachedNpc>>(), std::memory_order_release);
+    g_cachedEntities.Publish(std::make_shared<const std::vector<CachedNpc>>());
     g_fullScanStats.store(ScanStats{}, std::memory_order_release);
 
     g_lastScanStatus.clear();
@@ -652,7 +706,7 @@ void UpdateInternalUi(bool pollModule) {
 
     InternalDiagnostics diagnostics{};
     const bool diagnosticsAvailable = g_internalLoaded &&
-        GetInternalDiagnostics(g_process.processId, g_internalDllPath, diagnostics);
+        GetInternalDiagnostics(g_process.processId, diagnostics);
     if (diagnosticsAvailable) g_internalReady = diagnostics.hookInstalled != 0 &&
         (diagnostics.presentCalls != 0 || diagnostics.endSceneCalls != 0);
 
@@ -1087,7 +1141,7 @@ LRESULT CALLBACK MainProcedure(HWND window, UINT message, WPARAM wParam, LPARAM 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_instance = instance;
     synergylog::Write(nullptr, L"SynergyOverlay.log",
-        "SynergyOverlay 0.3.2 starting injector_bits=%u",
+        "SynergyOverlay 0.3.3 starting injector_bits=%u",
         static_cast<unsigned int>(sizeof(void*) * 8));
     timeBeginPeriod(1);
     g_configPath = (std::filesystem::path(ExecutableDirectory()) / L"config.json").wstring();
